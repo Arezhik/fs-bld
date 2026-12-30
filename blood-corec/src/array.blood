@@ -1,0 +1,215 @@
+namespace corec.array
+
+// ByteArray.started == false is the mkclean TABLE_MARKER state: initialized, but
+// not yet a real buffer. The first resize or append sets started.
+pub struct ByteArray {
+    pub buf: Vec<u8>
+    pub used: u64
+    pub initialized: bool
+    pub started: bool
+}
+
+// SizeAlign from corec/corec/array/array.c. align 0 grows 16, 32, ... 16384
+// while align * 8 <= total, then rounds up with the C bitmask.
+pub fn size_align(total: u64, align: u64) -> Option<u64> {
+    let a = if align == 0 {
+        loop (step: u64 = 16) {
+            if step >= 16384 || step * 8 > total { break step }
+            continue(step * 2)
+        }
+    } else {
+        align
+    }
+    if a == 0 { return .Some(total) }
+    let mask = a - 1
+    if total > std.u64.MAX - mask { return .None }
+    .Some((total + mask) & (std.u64.MAX - mask))
+}
+
+pub fn ByteArray.init() -> ByteArray {
+    ByteArray { buf: [], used: 0, initialized: true, started: false }
+}
+
+fn grow_cap(mut a: ByteArray, total: u64, align: u64) -> i32 {
+    if total <= a.buf.len() { return corec.error.ERR_NONE }
+    let cap = size_align(total, align)?? return corec.error.ERR_OUT_OF_MEMORY
+    if cap < total { return corec.error.ERR_OUT_OF_MEMORY }
+    loop {
+        if a.buf.len() >= cap { break }
+        a.buf.push(0)
+    }
+    corec.error.ERR_NONE
+}
+
+pub fn ByteArray.clear(mut a: ByteArray) {
+    if !a.initialized { return }
+    a.buf = []
+    a.used = 0
+}
+
+pub fn ByteArray.resize(mut a: ByteArray, new_len: u64, align: u64) -> i32 {
+    if !a.initialized { return corec.error.ERR_INVALID_PARAM }
+    if new_len > a.buf.len() {
+        let err = grow_cap(mut a, new_len, align)
+        if err != corec.error.ERR_NONE { return err }
+    }
+    if new_len > a.used {
+        let i = a.used
+        loop {
+            if i >= new_len { break }
+            a.buf[i] = 0
+            i = i + 1
+        }
+    }
+    a.used = new_len
+    a.started = true
+    corec.error.ERR_NONE
+}
+
+pub fn ByteArray.append(mut a: ByteArray, data: [u8], align: u64) -> i32 {
+    if !a.initialized { return corec.error.ERR_INVALID_PARAM }
+    if data.len() > std.u64.MAX - a.used { return corec.error.ERR_OUT_OF_MEMORY }
+    let total = a.used + data.len()
+    if total > a.buf.len() {
+        let err = grow_cap(mut a, total, align)
+        if err != corec.error.ERR_NONE { return err }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        a.buf[a.used] = data[i]
+        a.used = a.used + 1
+        i = i + 1
+    }
+    a.started = true
+    corec.error.ERR_NONE
+}
+
+pub fn ByteArray.shrink(mut a: ByteArray, delta: u64) {
+    if !a.started { return }
+    if delta >= a.used {
+        a.used = 0
+    } else {
+        a.used = a.used - delta
+    }
+}
+
+pub fn ByteArray.zero(mut a: ByteArray) {
+    if !a.started { return }
+    for i in 0..a.used {
+        a.buf[i] = 0
+    }
+}
+
+pub fn ByteArray.remove(mut a: ByteArray, offset: u64, len: u64) -> i32 {
+    if !a.started {
+        if len == 0 { return corec.error.ERR_NONE }
+        return corec.error.ERR_INVALID_PARAM
+    }
+    if offset > a.used || len > a.used - offset {
+        return corec.error.ERR_INVALID_PARAM
+    }
+    if len == 0 { return corec.error.ERR_NONE }
+    let next = Vec.new<u8>()
+    for i in 0..a.used {
+        if i < offset || i >= offset + len {
+            next.push(a.buf[i])
+        }
+    }
+    a.buf = next
+    a.used = a.used - len
+    corec.error.ERR_NONE
+}
+
+pub fn ByteArray.len(a: ByteArray) -> u64 {
+    if a.started { a.used } else { 0 }
+}
+
+pub fn ByteArray.is_empty(a: ByteArray) -> bool {
+    ByteArray.len(a) == 0
+}
+
+pub fn ByteArray.as_slice(a: ByteArray) -> Vec<u8> {
+    if !a.started || a.used == 0 { return [] }
+    a.buf.slice(0, a.used)
+}
+
+test "size_align matches array.c SizeAlign" {
+    assert (size_align(0, 0)?? 1u64) == 0
+    assert (size_align(1, 0)?? 0u64) == 16
+    assert (size_align(16, 0)?? 0u64) == 16
+    assert (size_align(17, 0)?? 0u64) == 32
+    assert (size_align(127, 0)?? 0u64) == 128
+    assert (size_align(128, 0)?? 0u64) == 128
+    assert (size_align(129, 0)?? 0u64) == 160
+    assert (size_align(2000, 0)?? 0u64) == 2048
+    assert (size_align(131072, 0)?? 0u64) == 131072
+    assert (size_align(131073, 0)?? 0u64) == 147456
+    assert (size_align(0, 8)?? 1u64) == 0
+    assert (size_align(8, 8)?? 0u64) == 8
+    assert (size_align(10, 8)?? 0u64) == 16
+    assert (size_align(1, 1)?? 0u64) == 1
+    assert (size_align(3, 2)?? 0u64) == 4
+    assert size_align(std.u64.MAX, 16).is_none()
+    assert (size_align(std.u64.MAX, 1)?? 0u64) == std.u64.MAX
+}
+
+test "init is the unused marker and append starts the buffer" {
+    let a = ByteArray.init()
+    assert a.initialized
+    assert a.started == false
+    assert ByteArray.is_empty(a)
+    assert ByteArray.len(a) == 0
+    assert ByteArray.append(mut a, [9u8, 8u8, 7u8], 0) == corec.error.ERR_NONE
+    assert a.started
+    assert ByteArray.len(a) == 3
+    assert a.buf.len() == 16
+    let s = ByteArray.as_slice(a)
+    assert s.get(0)? == 9
+    assert s.get(2)? == 7
+}
+
+test "resize zero-fills and shrink clamps" {
+    let a = ByteArray.init()
+    assert ByteArray.resize(mut a, 17, 0) == corec.error.ERR_NONE
+    assert a.started
+    assert ByteArray.len(a) == 17
+    assert a.buf.len() == 32
+    assert ByteArray.as_slice(a).get(16)? == 0
+    ByteArray.shrink(mut a, 2)
+    assert ByteArray.len(a) == 15
+    ByteArray.shrink(mut a, 100)
+    assert ByteArray.len(a) == 0
+    assert a.started
+    assert ByteArray.is_empty(a)
+}
+
+test "remove rejects out of bounds and deletes a middle span" {
+    let a = ByteArray.init()
+    assert ByteArray.append(mut a, [1u8, 2u8, 3u8, 4u8], 1) == corec.error.ERR_NONE
+    assert ByteArray.remove(mut a, 2, 5) == corec.error.ERR_INVALID_PARAM
+    assert ByteArray.len(a) == 4
+    assert ByteArray.remove(mut a, 1, 2) == corec.error.ERR_NONE
+    assert ByteArray.len(a) == 2
+    let s = ByteArray.as_slice(a)
+    assert s.get(0)? == 1
+    assert s.get(1)? == 4
+    assert ByteArray.remove(mut a, 0, 0) == corec.error.ERR_NONE
+}
+
+test "zero and clear keep the marker distinct from an empty buffer" {
+    let marker = ByteArray.init()
+    ByteArray.zero(mut marker)
+    ByteArray.clear(mut marker)
+    assert marker.initialized
+    assert marker.started == false
+    let a = ByteArray.init()
+    assert ByteArray.append(mut a, [4u8, 5u8], 1) == corec.error.ERR_NONE
+    ByteArray.zero(mut a)
+    assert ByteArray.as_slice(a).get(0)? == 0
+    assert ByteArray.as_slice(a).get(1)? == 0
+    ByteArray.clear(mut a)
+    assert a.started
+    assert ByteArray.len(a) == 0
+    assert ByteArray.as_slice(a).len() == 0
+}

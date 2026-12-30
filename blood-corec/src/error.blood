@@ -1,0 +1,36 @@
+namespace corec.error
+
+// Numeric values match corec/corec/err.h. INVALID_FILEPOS matches INVALID_FILEPOS_T.
+pub const ERR_NONE: i32 = 0
+pub const ERR_BUFFER_FULL: i32 = -1
+pub const ERR_OUT_OF_MEMORY: i32 = -2
+pub const ERR_INVALID_DATA: i32 = -3
+pub const ERR_INVALID_PARAM: i32 = -4
+pub const ERR_NOT_SUPPORTED: i32 = -5
+pub const ERR_NEED_MORE_DATA: i32 = -6
+pub const ERR_FILE_NOT_FOUND: i32 = -8
+pub const ERR_END_OF_FILE: i32 = -9
+pub const ERR_DEVICE_ERROR: i32 = -10
+pub const ERR_SYNCED: i32 = -11
+pub const ERR_DATA_NOT_FOUND: i32 = -12
+pub const ERR_READ: i32 = -21
+pub const ERR_WRITE: i32 = -22
+pub const INVALID_FILEPOS: i64 = -1
+
+test "corec error constants match err.h" {
+    assert ERR_NONE == 0
+    assert ERR_BUFFER_FULL == -1
+    assert ERR_OUT_OF_MEMORY == -2
+    assert ERR_INVALID_DATA == -3
+    assert ERR_INVALID_PARAM == -4
+    assert ERR_NOT_SUPPORTED == -5
+    assert ERR_NEED_MORE_DATA == -6
+    assert ERR_FILE_NOT_FOUND == -8
+    assert ERR_END_OF_FILE == -9
+    assert ERR_DEVICE_ERROR == -10
+    assert ERR_SYNCED == -11
+    assert ERR_DATA_NOT_FOUND == -12
+    assert ERR_READ == -21
+    assert ERR_WRITE == -22
+    assert INVALID_FILEPOS == -1
+}

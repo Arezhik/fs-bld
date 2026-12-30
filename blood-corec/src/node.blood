@@ -1,0 +1,282 @@
+namespace corec.node
+
+@derive(Copy, Eq, Show)
+pub struct NodeId { index: u64, generation: u64 }
+
+pub struct NodeSlot<T> {
+    generation: u64
+    live: bool
+    class_id: u32
+    parent: Option<NodeId>
+    children: Vec<NodeId>
+    payload: Option<T>
+}
+
+pub struct NodeTree<T> {
+    slots: Vec<NodeSlot<T>>
+    free_list: Vec<u64>
+}
+
+pub fn NodeTree.new<T>() -> NodeTree<T> {
+    NodeTree { slots: [], free_list: [] }
+}
+
+fn live<T>(t: NodeTree<T>, id: NodeId) -> bool {
+    if id.index >= t.slots.len() { return false }
+    t.slots[id.index].live && t.slots[id.index].generation == id.generation
+}
+
+fn parent_of<T>(t: NodeTree<T>, id: NodeId) -> Option<NodeId> {
+    if id.index >= t.slots.len() { return .None }
+    t.slots[id.index].parent
+}
+
+fn child_at<T>(t: NodeTree<T>, id: NodeId, index: u64) -> Option<NodeId> {
+    if id.index >= t.slots.len() { return .None }
+    if index >= t.slots[id.index].children.len() { return .None }
+    .Some(t.slots[id.index].children[index])
+}
+
+fn child_count<T>(t: NodeTree<T>, id: NodeId) -> u64 {
+    if id.index >= t.slots.len() { return 0 }
+    t.slots[id.index].children.len()
+}
+
+pub fn NodeTree.create<T>(mut t: NodeTree<T>, class_id: u32, move payload: T) -> NodeId {
+    if t.free_list.len() > 0 {
+        let index = t.free_list.pop() catch { _ => 0 }
+        let generation = t.slots[index].generation
+        t.slots[index].live = true
+        t.slots[index].class_id = class_id
+        t.slots[index].parent = .None
+        t.slots[index].children = []
+        t.slots[index].payload = .Some(payload)
+        return NodeId { index: index, generation: generation }
+    }
+    let index = t.slots.len()
+    t.slots.push(NodeSlot {
+        generation: 1,
+        live: true,
+        class_id: class_id,
+        parent: .None,
+        children: [],
+        payload: .Some(payload),
+    })
+    NodeId { index: index, generation: 1 }
+}
+
+fn remove_child_id<T>(mut t: NodeTree<T>, parent: NodeId, child: NodeId) {
+    if parent.index >= t.slots.len() { return }
+    let n = child_count(t, parent)
+    let kept = Vec.new<NodeId>()
+    for i in 0..n {
+        let kid = child_at(t, parent, i)?? NodeId { index: 0, generation: 0 }
+        if kid != child { kept.push(kid) }
+    }
+    t.slots[parent.index].children = kept
+}
+
+fn unlink<T>(mut t: NodeTree<T>, node: NodeId) {
+    if node.index >= t.slots.len() { return }
+    let old = parent_of(t, node)
+    t.slots[node.index].parent = .None
+    if old is .Some(p) { remove_child_id(mut t, p, node) }
+}
+
+fn insert_child<T>(mut t: NodeTree<T>, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+    let n = child_count(t, parent)
+    let next = Vec.new<NodeId>()
+    let placed = false
+    for i in 0..n {
+        let kid = child_at(t, parent, i)?? NodeId { index: 0, generation: 0 }
+        if !placed && before is .Some(b) && kid == b {
+            next.push(child)
+            placed = true
+        }
+        next.push(kid)
+    }
+    if !placed { next.push(child) }
+    t.slots[parent.index].children = next
+    t.slots[child.index].parent = .Some(parent)
+}
+
+fn is_child<T>(t: NodeTree<T>, parent: NodeId, child: NodeId) -> bool {
+    let n = child_count(t, parent)
+    for i in 0..n {
+        let kid = child_at(t, parent, i)?? NodeId { index: 0, generation: 0 }
+        if kid == child { return true }
+    }
+    false
+}
+
+fn walks_to<T>(t: NodeTree<T>, start: NodeId, needle: NodeId) -> bool {
+    let cur: Option<NodeId> = Option.Some(start)
+    let guard: u64 = 0
+    loop {
+        if guard > t.slots.len() { return true }
+        if cur is .None { return false }
+        let id = match cur {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if id == needle { return true }
+        if !live(t, id) { return false }
+        cur = parent_of(t, id)
+        guard = guard + 1
+    }
+}
+
+pub fn NodeTree.set_parent<T>(mut t: NodeTree<T>, node: NodeId, parent: Option<NodeId>, before: Option<NodeId>) -> i32 {
+    if !live(t, node) { return corec.error.ERR_INVALID_PARAM }
+    if before is .Some(b) && b == node { return corec.error.ERR_NONE }
+    if parent is .Some(p) {
+        if !live(t, p) || p == node || walks_to(t, p, node) {
+            return corec.error.ERR_INVALID_PARAM
+        }
+    } else if before is .Some(_) {
+        return corec.error.ERR_INVALID_PARAM
+    }
+    if before is .Some(b) {
+        let p = match parent {
+            .Some(v) => v,
+            .None => return corec.error.ERR_INVALID_PARAM,
+        }
+        if !live(t, b) || !is_child(t, p, b) { return corec.error.ERR_INVALID_PARAM }
+    }
+    unlink(mut t, node)
+    if parent is .Some(p) { insert_child(mut t, p, node, before) }
+    corec.error.ERR_NONE
+}
+
+fn destroy<T>(mut t: NodeTree<T>, id: NodeId) {
+    if id.index >= t.slots.len() { return }
+    let n = child_count(t, id)
+    let kids = Vec.new<NodeId>()
+    for i in 0..n {
+        let kid = child_at(t, id, i)?? NodeId { index: 0, generation: 0 }
+        kids.push(kid)
+    }
+    for kid in kids {
+        if live(t, kid) { destroy(mut t, kid) }
+    }
+    t.slots[id.index].live = false
+    t.slots[id.index].children = []
+    t.slots[id.index].parent = .None
+    t.slots[id.index].payload = .None
+    t.slots[id.index].generation = t.slots[id.index].generation + 1
+    t.free_list.push(id.index)
+}
+
+pub fn NodeTree.delete<T>(mut t: NodeTree<T>, id: NodeId) {
+    if !live(t, id) { return }
+    unlink(mut t, id)
+    destroy(mut t, id)
+}
+
+pub fn NodeTree.clear_children<T>(mut t: NodeTree<T>, parent: NodeId) {
+    if !live(t, parent) { return }
+    loop {
+        if child_count(t, parent) == 0 { break }
+        let child = child_at(t, parent, 0)?? break
+        NodeTree.delete(mut t, child)
+    }
+}
+
+pub fn NodeTree.parent<T>(t: NodeTree<T>, id: NodeId) -> Option<NodeId> {
+    if !live(t, id) { return .None }
+    parent_of(t, id)
+}
+
+pub fn NodeTree.first_child<T>(t: NodeTree<T>, id: NodeId) -> Option<NodeId> {
+    if !live(t, id) { return .None }
+    child_at(t, id, 0)
+}
+
+pub fn NodeTree.next_sibling<T>(t: NodeTree<T>, id: NodeId) -> Option<NodeId> {
+    if !live(t, id) { return .None }
+    let parent = parent_of(t, id)?? return .None
+    if !live(t, parent) { return .None }
+    let n = child_count(t, parent)
+    let seen = false
+    for i in 0..n {
+        let kid = child_at(t, parent, i)?? return .None
+        if seen { return .Some(kid) }
+        if kid == id { seen = true }
+    }
+    .None
+}
+
+pub fn NodeTree.children<T>(t: NodeTree<T>, id: NodeId) -> Vec<NodeId> {
+    if !live(t, id) { return [] }
+    let out = Vec.new<NodeId>()
+    let n = child_count(t, id)
+    for i in 0..n {
+        let kid = child_at(t, id, i)?? return out
+        out.push(kid)
+    }
+    out
+}
+
+pub fn NodeTree.class_id<T>(t: NodeTree<T>, id: NodeId) -> Option<u32> {
+    if !live(t, id) { return .None }
+    .Some(t.slots[id.index].class_id)
+}
+
+pub fn NodeTree.is_class<T>(t: NodeTree<T>, id: NodeId, class_id: u32) -> bool {
+    let found = NodeTree.class_id(t, id)?? return false
+    found == class_id
+}
+
+pub fn NodeTree.payload<T: std.Copy>(t: NodeTree<T>, id: NodeId) -> Option<T> {
+    if !live(t, id) { return .None }
+    t.slots[id.index].payload
+}
+
+test "index tree links siblings and deletes a subtree safely" {
+    let tree = NodeTree.new<i32>()
+    let root = NodeTree.create(mut tree, 1, 10)
+    let a = NodeTree.create(mut tree, 2, 20)
+    let b = NodeTree.create(mut tree, 3, 30)
+    let c = NodeTree.create(mut tree, 2, 40)
+    assert NodeTree.set_parent(mut tree, a, .Some(root), .None) == corec.error.ERR_NONE
+    assert NodeTree.set_parent(mut tree, c, .Some(root), .None) == corec.error.ERR_NONE
+    assert NodeTree.set_parent(mut tree, b, .Some(root), .Some(c)) == corec.error.ERR_NONE
+    let kids = NodeTree.children(tree, root)
+    assert kids.len() == 3
+    assert kids.get(0)? == a
+    assert kids.get(1)? == b
+    assert kids.get(2)? == c
+    assert NodeTree.first_child(tree, root).is_some()
+    assert (NodeTree.first_child(tree, root)?? a) == a
+    assert (NodeTree.next_sibling(tree, a)?? root) == b
+    assert (NodeTree.next_sibling(tree, b)?? root) == c
+    assert NodeTree.next_sibling(tree, c).is_none()
+    assert NodeTree.parent(tree, b).is_some()
+    assert (NodeTree.parent(tree, b)?? a) == root
+    assert NodeTree.is_class(tree, a, 2)
+    assert NodeTree.is_class(tree, a, 9) == false
+    assert (NodeTree.class_id(tree, c)?? 0u32) == 2
+    assert (NodeTree.payload(tree, b)?? 0i32) == 30
+    assert NodeTree.set_parent(mut tree, root, .Some(a), .None) == corec.error.ERR_INVALID_PARAM
+    assert NodeTree.set_parent(mut tree, a, .Some(root), .None) == corec.error.ERR_NONE
+    let moved = NodeTree.children(tree, root)
+    assert moved.get(0)? == b
+    assert moved.get(1)? == c
+    assert moved.get(2)? == a
+    let child = NodeTree.create(mut tree, 4, 50)
+    assert NodeTree.set_parent(mut tree, child, .Some(b), .None) == corec.error.ERR_NONE
+    NodeTree.delete(mut tree, b)
+    assert NodeTree.class_id(tree, b).is_none()
+    assert NodeTree.class_id(tree, child).is_none()
+    NodeTree.delete(mut tree, b)
+    let left = NodeTree.children(tree, root)
+    assert left.len() == 2
+    assert left.get(0)? == c
+    NodeTree.clear_children(mut tree, root)
+    assert NodeTree.children(tree, root).len() == 0
+    assert NodeTree.class_id(tree, c).is_none()
+    assert NodeTree.class_id(tree, root).is_some()
+    let bogus = NodeId { index: 99, generation: 1 }
+    NodeTree.delete(mut tree, bogus)
+    assert NodeTree.set_parent(mut tree, bogus, .Some(root), .None) == corec.error.ERR_INVALID_PARAM
+}

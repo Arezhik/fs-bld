@@ -1,0 +1,194 @@
+namespace corec.text
+
+fn ascii_upper(c: u8) -> u8 {
+    if c >= 97 && c <= 122 { c - 32 } else { c }
+}
+
+fn byte_or_nul(s: str, i: u64) -> u8 {
+    if i >= s.len() { 0 } else { s.byte(i) }
+}
+
+pub fn tcsnicmp_ascii(a: str, b: str, n: u64) -> i32 {
+    let i: u64 = 0
+    loop {
+        if i >= n { return 0 }
+        let ca = byte_or_nul(a, i)
+        let cb = byte_or_nul(b, i)
+        let fa = ascii_upper(ca)
+        let fb = ascii_upper(cb)
+        if fa != fb { return fa.to_i32() - fb.to_i32() }
+        if ca == 0 { return 0 }
+        i = i + 1
+    }
+}
+
+pub fn tcsisame_ascii(a: str, b: str) -> bool {
+    let n = a.len() + b.len() + 1
+    tcsnicmp_ascii(a, b, n) == 0
+}
+
+pub fn tcscmp(a: str, b: str) -> i32 {
+    let i: u64 = 0
+    loop {
+        let ca = byte_or_nul(a, i)
+        let cb = byte_or_nul(b, i)
+        if ca != cb { return ca.to_i32() - cb.to_i32() }
+        if ca == 0 { return 0 }
+        i = i + 1
+    }
+}
+
+fn take_prefix(src: str, nbytes: u64) -> str {
+    let n = if nbytes < src.len() { nbytes } else { src.len() }
+    let end = src.floor_char_boundary(n)
+    let part = src[0..end]
+    part.clone()
+}
+
+// dst_cap counts the trailing NUL, matching tcscpy_s / tcscat_s.
+pub fn tcscpy_bounded(dst_cap: u64, src: str) -> str {
+    if dst_cap == 0 { return "" }
+    take_prefix(src, dst_cap - 1)
+}
+
+pub fn tcscat_bounded(dst: str, dst_cap: u64, src: str) -> str {
+    if dst_cap == 0 || dst.len() >= dst_cap { return dst.clone() }
+    let extra = tcscpy_bounded(dst_cap - dst.len(), src)
+    let out = dst.clone()
+    out.push(extra)
+    out
+}
+
+pub fn crlf_line(s: str) -> str {
+    if s.ends_with("\r\n") { return s.clone() }
+    let out = s.clone()
+    out.push("\r\n")
+    out
+}
+
+fn is_space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 13 || c == 10
+}
+
+fn digit_value(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return c.to_i32() - 48 }
+    if c >= 97 && c <= 122 { return c.to_i32() - 87 }
+    if c >= 65 && c <= 90 { return c.to_i32() - 55 }
+    -1
+}
+
+fn parse_i64(s: str, base: i32) -> Option<i64> {
+    if base != 0 && (base < 2 || base > 36) { return .None }
+    let n = s.len()
+    let i: u64 = 0
+    loop {
+        if i >= n || !is_space(s.byte(i)) { break }
+        i = i + 1
+    }
+    if i >= n { return .None }
+    let neg = s.byte(i) == 45
+    if s.byte(i) == 43 || s.byte(i) == 45 {
+        i = i + 1
+    }
+    if i >= n { return .None }
+    let use_base = base
+    if base == 0 || base == 16 {
+        if i + 1 < n && s.byte(i) == 48 && (s.byte(i + 1) == 120 || s.byte(i + 1) == 88) {
+            use_base = 16
+            i = i + 2
+        } else if base == 0 && s.byte(i) == 48 {
+            use_base = 8
+        } else if base == 0 {
+            use_base = 10
+        }
+    }
+    if i >= n { return .None }
+    let any = false
+    let acc: i64 = 0
+    let ubase = use_base.to_i64()
+    loop {
+        if i >= n { break }
+        let dig = digit_value(s.byte(i))
+        if dig < 0 || dig >= use_base { break }
+        let mag = dig.to_i64()
+        if acc > (9223372036854775807i64 - mag) / ubase { return .None }
+        acc = acc * ubase + mag
+        any = true
+        i = i + 1
+    }
+    if !any { return .None }
+    if neg { .Some(0 - acc) } else { .Some(acc) }
+}
+
+pub fn string_to_int(s: str, base: i32) -> Option<i32> {
+    let v = parse_i64(s, base)?? return .None
+    if v < -2147483648 || v > 2147483647 { return .None }
+    .Some(v.to_i32())
+}
+
+pub fn string_to_int64(s: str, base: i32) -> Option<i64> {
+    parse_i64(s, base)
+}
+
+test "ascii case helpers match str.c" {
+    assert tcsisame_ascii("Abc", "aBc")
+    assert tcsisame_ascii("", "")
+    assert tcsisame_ascii("a", "A")
+    assert tcsisame_ascii("Abc", "abd") == false
+    assert tcsisame_ascii("a", "") == false
+    assert tcsnicmp_ascii("abc", "ABC", 3) == 0
+    assert tcsnicmp_ascii("abc", "abd", 2) == 0
+    assert tcsnicmp_ascii("abc", "abd", 3) == -1
+    assert tcsnicmp_ascii("a", "b", 0) == 0
+    assert tcsnicmp_ascii("ab", "a", 5) == 66
+    assert tcsnicmp_ascii("A", "b", 1) == -1
+    assert tcsnicmp_ascii("@", "`", 1) == -32
+    assert tcscmp("abc", "abc") == 0
+    assert tcscmp("abc", "abd") < 0
+    assert tcscmp("a", "A") == 32
+    assert tcscmp("", "") == 0
+    assert tcscmp("a", "") == 97
+}
+
+test "bounded copy and cat match tcscpy_s and tcscat_s" {
+    assert tcscpy_bounded(0, "hello") == ""
+    assert tcscpy_bounded(1, "hello") == ""
+    assert tcscpy_bounded(4, "hello") == "hel"
+    assert tcscpy_bounded(6, "hello") == "hello"
+    assert tcscpy_bounded(5, "hello") == "hell"
+    assert tcscat_bounded("ab", 0, "z") == "ab"
+    assert tcscat_bounded("ab", 2, "z") == "ab"
+    // cap 6 holds "ab" plus 3 more payload bytes ("abcde").
+    assert tcscat_bounded("ab", 6, "cdef") == "abcde"
+    assert tcscat_bounded("ab", 8, "cdef") == "abcdef"
+    assert crlf_line("hello") == "hello\r\n"
+    assert crlf_line("hello\r\n") == "hello\r\n"
+}
+
+test "string_to_int parses whitespace sign base and stops at junk" {
+    assert (string_to_int("  -12", 0)?? 0i32) == -12
+    assert (string_to_int("\t42", 10)?? 0i32) == 42
+    assert (string_to_int("+42", 10)?? 0i32) == 42
+    assert (string_to_int("0x10", 0)?? 0i32) == 16
+    assert (string_to_int("0X10", 0)?? 0i32) == 16
+    assert (string_to_int("010", 0)?? 0i32) == 8
+    assert (string_to_int("010", 10)?? 0i32) == 10
+    assert (string_to_int("ff", 16)?? 0i32) == 255
+    assert (string_to_int("0x2A", 16)?? 0i32) == 42
+    assert (string_to_int("1010", 2)?? 0i32) == 10
+    assert (string_to_int("12abc", 10)?? 0i32) == 12
+    assert (string_to_int("2147483647", 10)?? 0i32) == 2147483647
+    assert (string_to_int("-2147483648", 10)?? 0i32) == -2147483648
+    assert string_to_int("2147483648", 10).is_none()
+    assert string_to_int("-2147483649", 10).is_none()
+    assert string_to_int("", 10).is_none()
+    assert string_to_int("xyz", 10).is_none()
+    assert string_to_int("0x", 0).is_none()
+    assert string_to_int("+", 10).is_none()
+    assert (string_to_int("08", 0)?? 1i32) == 0
+    assert (string_to_int64("0x0000000100000002", 0)?? 0i64) == 4294967298
+    assert (string_to_int64("  -99", 10)?? 0i64) == -99
+    assert string_to_int64("nope", 10).is_none()
+    assert string_to_int("12", 1).is_none()
+    assert string_to_int("12", 37).is_none()
+}

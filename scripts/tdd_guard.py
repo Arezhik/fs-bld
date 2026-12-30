@@ -12,7 +12,13 @@ def main():
     path = ""
     if "path" in event.get("tool_input", {}):
         path = event["tool_input"]["path"]
-    if path.endswith(".blood") and "blood-mkclean" in path or "blood/" in path:
+    watched = (
+        "blood/" in path
+        or "blood-mkclean" in path
+        or "blood-corec" in path
+        or "blood-ebml2" in path
+    )
+    if path.endswith(".blood") and watched:
         content = event.get("tool_input", {}).get("content", "") or event.get("tool_input", {}).get("new_string", "")
         if "fn " in content and "test " not in content:
             print("TDD GUARD: Blood code change without accompanying test. Write the test first.", file=sys.stderr)

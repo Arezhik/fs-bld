@@ -1,0 +1,32 @@
+namespace corec.date
+
+// Unix seconds from 1970-01-01 to the corec/Matroska epoch 2001-01-01T00:00:00Z.
+pub const COREC_DATE_OFFSET: i64 = 0x3A4FC880
+
+// LinuxToDateTime bumps a zero result because 0 is INVALID_DATETIME_T.
+pub fn unix_to_corec_date(unix_sec: i64) -> i64 {
+    let shifted = unix_sec - COREC_DATE_OFFSET
+    if shifted == 0 { 1 } else { shifted }
+}
+
+// EBML_DateSetDateTime stores corec seconds as nanoseconds. Date 0 is invalid.
+pub fn corec_date_to_ebml_ns(date: i64) -> Option<i64> {
+    if date == 0 { return .None }
+    let scale = 1000000000i64
+    if date > 0 && date > 9223372036854775807i64 / scale { return .None }
+    if date < 0 && date < -9223372036854775807i64 / scale { return .None }
+    .Some(date * scale)
+}
+
+test "unix epoch offset and ebml nanoseconds" {
+    assert COREC_DATE_OFFSET == 978307200
+    assert COREC_DATE_OFFSET == 0x3A4FC880
+    assert unix_to_corec_date(978307200) == 1
+    assert unix_to_corec_date(978307201) == 1
+    assert unix_to_corec_date(978307202) == 2
+    assert unix_to_corec_date(0) == -978307200
+    assert corec_date_to_ebml_ns(0).is_none()
+    assert (corec_date_to_ebml_ns(1)?? 0i64) == 1000000000
+    assert (corec_date_to_ebml_ns(2)?? 0i64) == 2000000000
+    assert (corec_date_to_ebml_ns(-1)?? 0i64) == -1000000000
+}
