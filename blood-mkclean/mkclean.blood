@@ -1,0 +1,53 @@
+/// mkclean: clean and optimize Matroska files.
+/// Phase 0: CLI skeleton only. No remux logic yet.
+namespace app
+
+/// CLI options matching the C mkclean tool (from mkclean.c usage ~1765+).
+@derive(cli.Command)
+pub struct Mkclean {
+    @cli.Command(long: "remux", help: "redo the Clusters layout")
+    remux: bool,
+    @cli.Command(long: "keep-cues", help: "keep the original Cues content and move it to the front")
+    keep_cues: bool,
+    @cli.Command(long: "live", help: "the output resembles a live stream (not seekable; segment Duration is removed)")
+    live: bool,
+    @cli.Command(long: "alt-3d", help: "the track has alternate 3D fields (left first); implies --remux")
+    alt_3d: Option<str>,
+    @cli.Command(long: "doctype", help: "force the doctype version (1-7)")
+    doctype: Option<str>,
+    @cli.Command(long: "timecodescale", help: "global TimestampScale in nanoseconds")
+    timecodescale: Option<str>,
+    @cli.Command(long: "optimize", help: "use all possible optimizations (default: off)")
+    optimize: bool,
+    @cli.Command(long: "optimize_nv", help: "use all possible optimizations except video tracks")
+    optimize_nv: bool,
+    @cli.Command(long: "no-optimize", help: "do not use any optimization")
+    no_optimize: bool,
+    @cli.Command(long: "compalgo", help: "compression algorithm to use")
+    compalgo: Option<str>,
+    @cli.Command(long: "unsafe", help: "use unsafe optimizations")
+    unsafe: bool,
+    @cli.Command(long: "regression", help: "regression testing mode")
+    regression: bool,
+    @cli.Command(long: "read-buffer", help: "read buffer size in KiB")
+    read_buffer: Option<str>,
+    @cli.Command(long: "write-buffer", help: "write buffer size in KiB")
+    write_buffer: Option<str>,
+    @cli.Command(short: "q", long: "quiet", help: "don't output progress and file info")
+    quiet: bool,
+    @cli.Command(long: "version", help: "show the version")
+    version: bool,
+    @cli.Command(positional: true, help: "Matroska source file")
+    src: Option<str>,
+    @cli.Command(positional: true, help: "optional destination file")
+    dst: Option<str>,
+}
+
+const VERSION: str = "0.10.0-blood"
+
+pub fn main() -> i32 {
+    // TODO: implement full CLI parsing, exact help/version matching C, exit codes
+    // For Phase 0: basic skeleton. Exact match required before close.
+    println("mkclean v" + VERSION + " (Blood skeleton)")
+    0
+}

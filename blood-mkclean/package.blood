@@ -1,0 +1,4 @@
+Package {
+    name: "mkclean",
+    entry: "app.main",
+}
