@@ -218,7 +218,7 @@ pub fn run(cmd: Mkparts) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoE
                 copy_range(data, p.head_pos, p.head_size, out)?
                 // append segment data to the same file
                 let existing = std.sys.Fs.read(out)?
-                let mut combined = existing
+                let combined = existing
                 let seg_slice = data[p.segment_pos..p.segment_pos + p.segment_size]
                 combined.push_bytes(seg_slice)
                 std.sys.Fs.write(out, combined)?
