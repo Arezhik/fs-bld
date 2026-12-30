@@ -71,6 +71,14 @@ fn optimize_cues(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.s
     // TODO: full port of OptimizeCues
 }
 
+/// Stub for CleanTracks. Cite: ~977 in mkclean.c.
+fn clean_tracks(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !cmd.quiet {
+        std.sys.Stdio.write_err_bytes("clean_tracks stub\r\n")?
+    }
+    // TODO: full port of CleanTracks
+}
+
 /// Phase 2 remux with full flag structure.
 /// Full OptimizeCues (~534), GenerateCueEntries (~754), CleanTracks (~977), LinkClusters etc. remain incremental.
 fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -90,7 +98,8 @@ fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys
             std.sys.Stdio.write_err_bytes("Applying optimizations\r\n")?
         }
         optimize_cues(data, cmd)?
-        // TODO: CleanTracks (~977), ShrinkCommonHeader, BlockIsCompressed
+        clean_tracks(data, cmd)?
+        // TODO: ShrinkCommonHeader, BlockIsCompressed
     }
     if cmd.keep_cues {
         if !cmd.quiet {
