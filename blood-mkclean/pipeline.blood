@@ -1,0 +1,1882 @@
+/// Phase 1 mkclean remux. Cite: mkclean.c CheckMatroskaHead, CleanTracks,
+/// GenerateCueEntries, SettleClustersWithCues, and WriteCluster.
+namespace app.pipeline
+
+pub struct Phase1Flags {
+    regression: bool,
+    quiet: bool,
+    live: bool,
+    unsafe: bool,
+    keep_cues: bool,
+    remux_flag: bool,
+    optimize: bool,
+    unoptimize: bool,
+}
+
+pub struct RemuxOutput {
+    code: i32,
+    bytes: Vec<u8>,
+}
+
+const EXTRA_SEEK_SPACE: i64 = 22
+const MIN_TIMESTAMP_SCALE: u64 = 100000
+const CUE_GAP_NS: i64 = 800000000
+const INVALID_TS: i64 = 9223372036854775807
+
+fn digit(d: u8) -> str {
+    let chars = "0123456789"
+    let i = d.to_u64()
+    chars[i..i + 1].clone()
+}
+
+fn u64_dec(v: u64) -> str {
+    if v == 0 {
+        return "0"
+    }
+    let n = v
+    let digs: Vec<u8> = []
+    while n > 0 {
+        digs.push((n % 10).to_u8())
+        n = n / 10
+    }
+    let out = "".clone()
+    let i = digs.len()
+    while i > 0 {
+        i = i - 1
+        out.push(digit(digs[i]))
+        }
+    out
+}
+
+fn i64_dec(v: i64) -> str {
+    if v < 0 {
+        let out = "-".clone()
+        out.push(u64_dec((0 - v).to_u64()))
+        return out
+    }
+    u64_dec(v.to_u64())
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out = "".clone()
+    let i = s.len()
+    while i < width {
+        out.push(" ")
+        i = i + 1
+    }
+    out.push(s)
+    out
+}
+
+fn ascii_char(b: u8) -> str {
+    let chars = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if b >= 32 && b < 127 {
+        let i = (b - 32).to_u64()
+        return chars[i..i + 1].clone()
+    }
+    if b == 10 {
+        return "\n"
+    }
+    if b == 13 {
+        return "\r"
+    }
+    if b == 9 {
+        return "\t"
+    }
+    "?"
+}
+
+fn bytes_as_text(data: [u8]) -> str {
+    let out = "".clone()
+    let i = 0
+    while i < data.len() {
+        if data[i] == 0 {
+            break
+        }
+        out.push(ascii_char(data[i]))
+        i = i + 1
+    }
+    out
+}
+
+fn copy_bytes(data: [u8], start: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0
+    while i < n && start + i < data.len() {
+        out.push(data[start + i])
+        i = i + 1
+    }
+    out
+}
+
+fn write_err(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(text)?
+}
+
+fn profile_c_name(profile: u32) -> str {
+    if profile == matroska2.schema.PROFILE_MATROSKA_V1 { "matroska v1" }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V2 { "matroska v2" }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V3 { "matroska v3" }
+    else if profile == matroska2.schema.PROFILE_WEBM { "webm" }
+    else if profile == matroska2.schema.PROFILE_DIVX { "matroska+DivX" }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V4 { "matroska v4" }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V5 { "matroska v5" }
+    else { "unknown" }
+}
+
+fn fill_one_default(mut doc: ebml2.element.Document, child: corec.node.NodeId) {
+    let body = ebml2.element.Document.body(doc, child)
+    if body.kind == ebml2.context.KIND_MASTER {
+        fill_tree_defaults(mut doc, child)
+        return
+    }
+    if body.data_size >= 0 {
+        return
+    }
+    if body.kind == ebml2.context.KIND_FLOAT {
+        let bits = 0u64
+        let width = 8u8
+        if matroska2.schema.default_float_whole(body.ebml_id) is .Some(whole) {
+            if whole == 1 { bits = 0x3FF0000000000000u64 }
+            else if whole == 8000 { bits = 0x40BF400000000000u64 }
+        }
+        let kept = ebml2.element.Document.body(doc, child)
+        kept.float_bits = bits
+        kept.float_width = width
+        kept.data_size = width.to_i64()
+        kept.kind = ebml2.context.KIND_FLOAT
+        kept.is_default = true
+        kept.value_is_set = true
+        kept.need_size_update = false
+        ebml2.element.Document.set_body(mut doc, child, move kept)
+    }
+}
+
+fn fill_tree_defaults(mut doc: ebml2.element.Document, id: corec.node.NodeId) {
+    for child in kids(doc, id) {
+        fill_one_default(mut doc, child)
+    }
+}
+
+fn kids(doc: ebml2.element.Document, parent: corec.node.NodeId) -> Vec<corec.node.NodeId> {
+    let out: Vec<corec.node.NodeId> = []
+    let cur = ebml2.element.first_child(doc, parent)
+    while cur is .Some(id) {
+        out.push(id)
+        cur = ebml2.element.next_sibling(doc, id)
+    }
+    out
+}
+
+fn delete_node(mut doc: ebml2.element.Document, id: corec.node.NodeId) {
+    corec.node.NodeTree.delete(mut doc.tree, id)
+}
+
+fn find_id(doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32) -> Option<corec.node.NodeId> {
+    ebml2.master.find_child(doc, parent, eid)
+}
+
+fn delete_children_id(mut doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32) {
+    let list = kids(doc, parent)
+    for id in list {
+        if ebml2.element.Document.body(doc, id).ebml_id == eid {
+            delete_node(mut doc, id)
+        }
+    }
+}
+
+fn uint_is_default(eid: u32, value: u64) -> bool {
+    if matroska2.schema.default_uint(eid) is .Some(d) {
+        return value == d
+    }
+    if eid == ebml2.context.EBML_VERSION_ID || eid == ebml2.context.EBML_READ_VERSION_ID || eid == ebml2.context.EBML_DOCTYPE_VERSION_ID || eid == ebml2.context.EBML_DOCTYPE_READ_VERSION_ID {
+        return value == 1
+    }
+    if eid == ebml2.context.EBML_MAX_ID_LENGTH_ID {
+        return value == 4
+    }
+    if eid == ebml2.context.EBML_MAX_SIZE_LENGTH_ID {
+        return value == 8
+    }
+    false
+}
+
+fn text_is_default(eid: u32, text: str) -> bool {
+    if matroska2.schema.default_string(eid) is .Some(d) {
+        return text == d
+    }
+    if eid == ebml2.context.EBML_DOCTYPE_ID {
+        return text == "matroska"
+    }
+    false
+}
+
+fn float_is_default(eid: u32, bits: u64, width: u8) -> bool {
+    if matroska2.schema.default_float_whole(eid) is .Some(whole) {
+        if whole == 8000 {
+            if width == 8 && bits == 0x40BF400000000000u64 { return true }
+            if width == 4 && bits == 0x45FA0000u64 { return true }
+        }
+        if whole == 1 {
+            if width == 8 && bits == 0x3FF0000000000000u64 { return true }
+            if width == 4 && bits == 0x3F800000u64 { return true }
+        }
+        if whole == 0 && bits == 0 { return true }
+    }
+    false
+}
+
+fn mark_uint(mut doc: ebml2.element.Document, id: corec.node.NodeId) {
+    let body = ebml2.element.Document.body(doc, id)
+    body.is_default = uint_is_default(body.ebml_id, body.uint_value)
+    ebml2.element.Document.set_body(mut doc, id, move body)
+}
+
+fn read_uint(doc: ebml2.element.Document, id: corec.node.NodeId) -> u64 {
+    ebml2.element.Document.body(doc, id).uint_value
+}
+
+fn child_uint(doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32) -> Option<u64> {
+    if find_id(doc, parent, eid) is .Some(id) {
+        return .Some(read_uint(doc, id))
+    }
+    .None
+}
+
+fn child_text(doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32) -> str {
+    if find_id(doc, parent, eid) is .Some(id) {
+        return ebml2.element.Document.body(doc, id).text.clone()
+    }
+    ""
+}
+
+fn add_child(mut doc: ebml2.element.Document, parent: corec.node.NodeId, child: corec.node.NodeId) {
+    let _ = ebml2.element.append_child(mut doc, parent, child)
+}
+
+fn make_uint(mut doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32, value: u64) -> corec.node.NodeId {
+    let id = ebml2.element.Document.create(mut doc, eid, ebml2.context.KIND_UINT)
+    ebml2.scalar.set_uint(mut doc, id, value)
+    mark_uint(mut doc, id)
+    add_child(mut doc, parent, id)
+    id
+}
+
+fn make_text(mut doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32, text: str) -> corec.node.NodeId {
+    let id = ebml2.element.Document.create(mut doc, eid, ebml2.context.KIND_STRING)
+    ebml2.scalar.set_text(mut doc, id, text)
+    let body = ebml2.element.Document.body(doc, id)
+    body.is_default = text_is_default(eid, text)
+    ebml2.element.Document.set_body(mut doc, id, move body)
+    add_child(mut doc, parent, id)
+    id
+}
+
+fn make_binary(mut doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32, data: [u8]) -> corec.node.NodeId {
+    let id = ebml2.element.Document.create(mut doc, eid, ebml2.context.KIND_BINARY)
+    ebml2.scalar.set_binary(mut doc, id, data)
+    add_child(mut doc, parent, id)
+    id
+}
+
+fn set_existing_uint(mut doc: ebml2.element.Document, id: corec.node.NodeId, value: u64) {
+    ebml2.scalar.set_uint(mut doc, id, value)
+    mark_uint(mut doc, id)
+}
+
+fn set_existing_text(mut doc: ebml2.element.Document, id: corec.node.NodeId, text: str) {
+    let eid = ebml2.element.Document.body(doc, id).ebml_id
+    ebml2.scalar.set_text(mut doc, id, text)
+    let body = ebml2.element.Document.body(doc, id)
+    body.is_default = text_is_default(eid, text)
+    ebml2.element.Document.set_body(mut doc, id, move body)
+}
+
+fn move_before(mut doc: ebml2.element.Document, parent: corec.node.NodeId, node: corec.node.NodeId, before: corec.node.NodeId) {
+    let _ = corec.node.NodeTree.set_parent(mut doc.tree, node, .Some(parent), .Some(before))
+}
+
+fn move_first(mut doc: ebml2.element.Document, parent: corec.node.NodeId, node: corec.node.NodeId) {
+    if ebml2.element.first_child(doc, parent) is .Some(first) {
+        if first != node {
+            move_before(mut doc, parent, node, first)
+        }
+    }
+}
+
+fn show_progress(phase: i32, total: i32, pos: i64, total_size: i64, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if quiet {
+        return
+    }
+    let pct = 1i64
+    if total_size > 0 {
+        let at = if pos > 0 { pos } else { 0 }
+        pct = (100 * at) / total_size + 1
+    }
+    let line = "Progress ".clone()
+    line.push(i64_dec(phase.to_i64()))
+    line.push("/")
+    line.push(i64_dec(total.to_i64()))
+    line.push(": ")
+    line.push(pad_left(i64_dec(pct), 3))
+    line.push("%\r")
+    write_err(line)?
+}
+
+fn end_progress(phase: i32, total: i32, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if quiet {
+        return
+    }
+    let line = "Progress ".clone()
+    line.push(i64_dec(phase.to_i64()))
+    line.push("/")
+    line.push(i64_dec(total.to_i64()))
+    line.push(": 100%\r\n")
+    write_err(line)?
+}
+
+fn has_schema_default(eid: u32, kind: u8) -> bool {
+    if kind == ebml2.context.KIND_UINT && matroska2.schema.default_uint(eid) is .Some(_) {
+        return true
+    }
+    if kind == ebml2.context.KIND_STRING && matroska2.schema.default_string(eid) is .Some(_) {
+        return true
+    }
+    if kind == ebml2.context.KIND_FLOAT && matroska2.schema.default_float_whole(eid) is .Some(_) {
+        return true
+    }
+    false
+}
+
+fn missing_mandatory(doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) -> bool {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind != ebml2.context.KIND_MASTER {
+        return false
+    }
+    for sem in ebml2.context.Registry.children_of(reg, body.ebml_id) {
+        if !sem.mandatory {
+            continue
+        }
+        if ebml2.context.semantic_disabled(sem, profile) {
+            continue
+        }
+        if has_schema_default(sem.id, sem.kind) {
+            continue
+        }
+        if find_id(doc, id, sem.id) is .None {
+            return true
+        }
+    }
+    false
+}
+
+fn element_name(eid: u32) -> str {
+    let cat = matroska2.schema.Catalog.new()
+    matroska2.schema.Catalog.name_of(cat, eid)
+}
+
+fn check_context_c(mut doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let parent = ebml2.element.Document.body(doc, id)
+    if parent.kind != ebml2.context.KIND_MASTER {
+        return
+    }
+    let semantics = ebml2.context.Registry.children_of(reg, parent.ebml_id)
+    let guard: u64 = 0
+    while guard < 64 {
+        guard = guard + 1
+        let restarted = false
+        let list = kids(doc, id)
+        for child in list {
+            let body = ebml2.element.Document.body(doc, child)
+            if body.kind == ebml2.context.KIND_DUMMY {
+                continue
+            }
+            let matched = false
+            let disabled = false
+            let unique = false
+            let sem_id = 0u32
+            for sem in semantics {
+                if sem.id == body.ebml_id {
+                    matched = true
+                    disabled = ebml2.context.semantic_disabled(sem, profile)
+                    unique = sem.unique
+                    sem_id = sem.id
+                }
+            }
+            if !matched {
+                continue
+            }
+            if disabled {
+                if !quiet {
+                    let msg = "The ".clone()
+                    msg.push(element_name(sem_id))
+                    msg.push(" element at ")
+                    msg.push(i64_dec(body.element_position))
+                    msg.push(" is not part of profile '")
+                    msg.push(profile_c_name(profile))
+                    msg.push("', skipping\r\n")
+                    write_err(msg)?
+                }
+                delete_node(mut doc, child)
+                restarted = true
+                break
+            }
+            if unique {
+                let first = find_id(doc, id, sem_id)
+                let second = false
+                if first is .Some(f) {
+                    let nxt = ebml2.element.next_sibling(doc, f)
+                    while nxt is .Some(n) {
+                        if ebml2.element.Document.body(doc, n).ebml_id == sem_id {
+                            second = true
+                            break
+                        }
+                        nxt = ebml2.element.next_sibling(doc, n)
+                    }
+                }
+                if second {
+                    if !quiet {
+                        let msg = "The ".clone()
+                        msg.push(element_name(sem_id))
+                        msg.push(" element at ")
+                        msg.push(i64_dec(body.element_position))
+                        msg.push(" has multiple versions of the unique element ")
+                        msg.push(element_name(sem_id))
+                        msg.push("\r\n")
+                        write_err(msg)?
+                    }
+                    delete_node(mut doc, child)
+                    restarted = true
+                    break
+                }
+            }
+        }
+        if !restarted {
+            break
+        }
+    }
+    for sem in ebml2.context.Registry.children_of(reg, ebml2.element.Document.body(doc, id).ebml_id) {
+        if sem.mandatory && !has_schema_default(sem.id, sem.kind) && !ebml2.context.semantic_disabled(sem, profile) && find_id(doc, id, sem.id) is .None {
+            if !quiet {
+                let msg = "The ".clone()
+                msg.push(element_name(ebml2.element.Document.body(doc, id).ebml_id))
+                msg.push(" element at ")
+                msg.push(i64_dec(ebml2.element.Document.body(doc, id).element_position))
+                msg.push(" is missing mandatory element ")
+                msg.push(element_name(sem.id))
+                msg.push("\r\n")
+                write_err(msg)?
+            }
+        }
+    }
+}
+
+fn reduce_size(mut doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32, quiet: bool, unsafe: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    ebml2.element.set_size_length(mut doc, id, 0)
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind != ebml2.context.KIND_MASTER {
+        return true
+    }
+    if unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, id, false)
+    }
+    if body.ebml_id == matroska2.schema.BLOCK_GROUP_ID && missing_mandatory(doc, id, reg, profile) {
+        delete_node(mut doc, id)
+        return false
+    }
+    let list = kids(doc, id)
+    for child in list {
+        let child_body = ebml2.element.Document.body(doc, child)
+        if child_body.kind == ebml2.context.KIND_VOID || child_body.ebml_id == ebml2.context.EBML_VOID_ID || child_body.kind == ebml2.context.KIND_DUMMY || child_body.ebml_id == ebml2.context.EBML_CRC_ID || child_body.kind == ebml2.context.KIND_CRC {
+            delete_node(mut doc, child)
+            continue
+        }
+        let _kept = reduce_size(mut doc, child, reg, profile, quiet, unsafe)?
+    }
+    if kids(doc, id).len() == 0 && missing_mandatory(doc, id, reg, profile) {
+        delete_node(mut doc, id)
+        return false
+    }
+    ebml2.master.add_mandatory(mut doc, id, reg, profile)
+    fill_tree_defaults(mut doc, id)
+    fill_added_defaults(mut doc, id)
+    check_context_c(mut doc, id, reg, profile, quiet)?
+    true
+}
+
+/// add_mandatory inserts mandatory floats with no payload. Give them their
+/// default bits and mark them default so a size pass can skip them.
+fn fill_added_defaults(mut doc: ebml2.element.Document, id: corec.node.NodeId) {
+    for child in kids(doc, id) {
+        let body = ebml2.element.Document.body(doc, child)
+        if body.kind != ebml2.context.KIND_FLOAT {
+            continue
+        }
+        if body.data_size >= 0 && !body.need_size_update {
+            continue
+        }
+        if body.kind == ebml2.context.KIND_FLOAT {
+            let bits = 0u64
+            let width = 8u8
+            if matroska2.schema.default_float_whole(body.ebml_id) is .Some(whole) {
+                if whole == 1 {
+                    bits = 0x3FF0000000000000u64
+                } else if whole == 8000 {
+                    bits = 0x40BF400000000000u64
+                }
+            }
+            let kept = ebml2.element.Document.body(doc, child)
+            kept.float_bits = bits
+            kept.float_width = width
+            kept.data_size = width.to_i64()
+            kept.kind = ebml2.context.KIND_FLOAT
+            kept.is_default = true
+            kept.value_is_set = true
+            kept.need_size_update = false
+            ebml2.element.Document.set_body(mut doc, child, move kept)
+        }
+    }
+}
+
+fn store_scalar(mut doc: ebml2.element.Document, id: corec.node.NodeId, raw: [u8]) fails { ebml2.scalar.ScalarError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind == ebml2.context.KIND_UINT {
+        let value = ebml2.scalar.decode_uint(raw)?
+        let minimal = ebml2.scalar.encode_uint(value)
+        if uint_is_default(body.ebml_id, value) || minimal.len() == raw.len() {
+            ebml2.scalar.set_uint(mut doc, id, value)
+            mark_uint(mut doc, id)
+        } else {
+            ebml2.scalar.set_binary(mut doc, id, raw)
+            let kept = ebml2.element.Document.body(doc, id)
+            kept.uint_value = value
+            kept.kind = ebml2.context.KIND_BINARY
+            kept.is_default = false
+            kept.value_is_set = true
+            ebml2.element.Document.set_body(mut doc, id, move kept)
+        }
+        return
+    }
+    if body.kind == ebml2.context.KIND_SINT {
+        let value = ebml2.scalar.decode_sint(raw)?
+        let kept = ebml2.element.Document.body(doc, id)
+        kept.sint_value = value
+        kept.data_size = raw.len().to_i64()
+        kept.bytes = copy_bytes(raw, 0, raw.len())
+        kept.kind = ebml2.context.KIND_SINT
+        kept.value_is_set = true
+        kept.need_size_update = false
+        kept.is_default = false
+        ebml2.element.Document.set_body(mut doc, id, move kept)
+        return
+    }
+    if body.kind == ebml2.context.KIND_FLOAT {
+        let bits = ebml2.scalar.decode_float_bits(raw)?
+        let kept = ebml2.element.Document.body(doc, id)
+        kept.float_bits = bits
+        kept.float_width = raw.len().to_u8()
+        kept.data_size = raw.len().to_i64()
+        kept.kind = ebml2.context.KIND_FLOAT
+        kept.value_is_set = true
+        kept.need_size_update = false
+        kept.is_default = float_is_default(kept.ebml_id, bits, kept.float_width)
+        ebml2.element.Document.set_body(mut doc, id, move kept)
+        return
+    }
+    if body.kind == ebml2.context.KIND_STRING {
+        let text = bytes_as_text(raw)
+        ebml2.scalar.set_text(mut doc, id, text)
+        let kept = ebml2.element.Document.body(doc, id)
+        kept.is_default = text_is_default(kept.ebml_id, kept.text.clone())
+        ebml2.element.Document.set_body(mut doc, id, move kept)
+        return
+    }
+    if body.kind == ebml2.context.KIND_DATE {
+        ebml2.scalar.set_binary(mut doc, id, raw)
+        return
+    }
+    if body.kind == ebml2.context.KIND_BINARY || body.kind == ebml2.context.KIND_CRC {
+        ebml2.scalar.set_binary(mut doc, id, raw)
+        if body.kind == ebml2.context.KIND_CRC {
+            let kept = ebml2.element.Document.body(doc, id)
+            kept.kind = ebml2.context.KIND_CRC
+            ebml2.element.Document.set_body(mut doc, id, move kept)
+        }
+        return
+    }
+}
+
+fn load_value(mut doc: ebml2.element.Document, id: corec.node.NodeId, buf: [u8], reg: ebml2.context.Registry) fails { ebml2.parse.ParseError, ebml2.scalar.ScalarError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if !body.is_finite {
+        return
+    }
+    let data_at = ebml2.element.data_position(doc, id)
+    if data_at < 0 || body.data_size < 0 {
+        return
+    }
+    let start = data_at.to_u64()
+    let n = body.data_size.to_u64()
+    if start > buf.len() || n > buf.len() - start {
+        fail ebml2.parse.ParseError.PastEof
+    }
+    if body.kind == ebml2.context.KIND_MASTER {
+        let limit = data_at + body.data_size
+        let pos = start
+        while pos < limit.to_u64() {
+            let found = ebml2.parse.find_next_element(mut doc, buf, pos, limit, true, reg)?
+            if found.upper_levels > 0 || found.found is .None {
+                break
+            }
+            let child = match found.found {
+                .Some(c) => c,
+                .None => break,
+            }
+            add_child(mut doc, id, child)
+            load_value(mut doc, child, buf, reg)?
+            let end = ebml2.element.end_position(doc, child)
+            if end <= pos.to_i64() {
+                break
+            }
+            pos = end.to_u64()
+        }
+        return
+    }
+    if body.kind == ebml2.context.KIND_VOID || body.kind == ebml2.context.KIND_DUMMY {
+        return
+    }
+    let raw = copy_bytes(buf, start, n)
+    store_scalar(mut doc, id, raw)?
+}
+
+fn skip_mkclean_prefix(s: str) -> str {
+    if s.len() >= 14 && corec.text.tcsnicmp_ascii(s, "mkclean ", 8) == 0 {
+        return s[14..s.len()].clone()
+    }
+    s.clone()
+}
+
+pub fn writing_app(muxing: str, writing: str, flags: Phase1Flags) -> str {
+    let original = muxing.clone()
+    if !corec.text.tcsisame_ascii(writing, muxing) {
+        if original.len() > 0 {
+            original.push(" + ")
+        }
+        original.push(writing)
+    }
+    let s = skip_mkclean_prefix(original)
+    if flags.regression {
+        if s.len() > 0 {
+            let out = "mkclean regression from ".clone()
+            out.push(s)
+            return out
+        }
+        return "mkclean regression"
+    }
+    let out = "mkclean 0.10.0".clone()
+    let marked = flags.remux_flag || flags.optimize || flags.live || flags.unoptimize
+    if marked {
+        out.push(" ")
+    }
+    if flags.remux_flag {
+        out.push("r")
+    }
+    if flags.optimize {
+        out.push("o")
+    }
+    if flags.live {
+        out.push("l")
+    }
+    if flags.unoptimize {
+        out.push("u")
+    }
+    if s.len() > 0 {
+        out.push(" from ")
+        out.push(s)
+    }
+    out
+}
+
+fn reorder_info(mut doc: ebml2.element.Document, info: corec.node.NodeId) {
+    if find_id(doc, info, matroska2.schema.TIMESTAMP_SCALE_ID) is .Some(scale) {
+        move_first(mut doc, info, scale)
+    }
+    let before = if find_id(doc, info, matroska2.schema.TIMESTAMP_SCALE_ID) is .Some(scale) {
+        scale
+    } else if ebml2.element.first_child(doc, info) is .Some(first) {
+        first
+    } else {
+        return
+    }
+    if find_id(doc, info, matroska2.schema.DURATION_ID) is .Some(duration) {
+        if duration != before {
+            move_before(mut doc, info, duration, before)
+        }
+    }
+}
+
+fn reorder_track(mut doc: ebml2.element.Document, track: corec.node.NodeId) {
+    if find_id(doc, track, matroska2.schema.TRACK_NUMBER_ID) is .Some(num) {
+        move_first(mut doc, track, num)
+    }
+    if find_id(doc, track, matroska2.schema.TRACK_NUMBER_ID) is .Some(num) {
+        if find_id(doc, track, matroska2.schema.TRACK_TYPE_ID) is .Some(kind) {
+            if ebml2.element.next_sibling(doc, num) is .Some(nxt) {
+                if nxt != kind {
+                    move_before(mut doc, track, kind, nxt)
+                }
+            }
+        }
+    }
+    if find_id(doc, track, matroska2.schema.TRACK_TYPE_ID) is .Some(kind) {
+        if find_id(doc, track, matroska2.schema.CODEC_ID_ID) is .Some(codec) {
+            if ebml2.element.next_sibling(doc, kind) is .Some(nxt) {
+                if nxt != codec {
+                    move_before(mut doc, track, codec, nxt)
+                }
+            }
+        }
+    }
+}
+
+fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, has_attachments: bool, quiet: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if find_id(doc, track, matroska2.schema.TRACK_NUMBER_ID) is .None {
+        if !quiet {
+            let msg = "The track at ".clone()
+            msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
+            msg.push(" has no number set!\r\n")
+            write_err(msg)?
+        }
+        delete_node(mut doc, track)
+        return false
+    }
+    let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
+    if find_id(doc, track, matroska2.schema.CODEC_ID_ID) is .None {
+        if !quiet {
+            let msg = "The track ".clone()
+            msg.push(u64_dec(number))
+            msg.push(" at ")
+            msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
+            msg.push(" has no CodecID set!\r\n")
+            write_err(msg)?
+        }
+        delete_node(mut doc, track)
+        return false
+    }
+    if find_id(doc, track, matroska2.schema.TRACK_TYPE_ID) is .None {
+        if !quiet {
+            let msg = "The track ".clone()
+            msg.push(u64_dec(number))
+            msg.push(" at ")
+            msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
+            msg.push(" has no type set!\r\n")
+            write_err(msg)?
+        }
+        delete_node(mut doc, track)
+        return false
+    }
+    if find_id(doc, track, matroska2.schema.VIDEO_ID) is .Some(video) {
+        let width = child_uint(doc, video, matroska2.schema.PIXEL_WIDTH_ID)?? 0
+        let height = child_uint(doc, video, matroska2.schema.PIXEL_HEIGHT_ID)?? 0
+        if width == 0 || height == 0 {
+            if !quiet {
+                let msg = "The track ".clone()
+                msg.push(u64_dec(number))
+                msg.push(" at ")
+                msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
+                msg.push(" has invalid pixel dimensions ")
+                msg.push(u64_dec(width))
+                msg.push("x")
+                msg.push(u64_dec(height))
+                msg.push("!\r\n")
+                write_err(msg)?
+            }
+            delete_node(mut doc, track)
+            return false
+        }
+        if find_id(doc, video, matroska2.schema.DISPLAY_WIDTH_ID) is .Some(dw) {
+            if read_uint(doc, dw) == width {
+                delete_node(mut doc, dw)
+            }
+        }
+        if find_id(doc, video, matroska2.schema.DISPLAY_HEIGHT_ID) is .Some(dh) {
+            if read_uint(doc, dh) == height {
+                delete_node(mut doc, dh)
+            }
+        }
+    }
+    if find_id(doc, track, matroska2.schema.AUDIO_ID) is .Some(audio) {
+        if find_id(doc, audio, matroska2.schema.SAMPLING_FREQUENCY_ID) is .Some(freq) && find_id(doc, audio, matroska2.schema.OUTPUT_SAMPLING_FREQUENCY_ID) is .Some(out_freq) {
+            let a = ebml2.element.Document.body(doc, freq)
+            let b = ebml2.element.Document.body(doc, out_freq)
+            if a.float_bits == b.float_bits && a.float_width == b.float_width {
+                delete_node(mut doc, out_freq)
+            }
+        }
+    }
+    if !has_attachments {
+        delete_children_id(mut doc, track, matroska2.schema.ATTACHMENT_LINK_ID)
+    }
+    reorder_track(mut doc, track)
+    true
+}
+
+fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, has_attachments: bool, quiet: bool) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let list = kids(doc, tracks)
+    for track in list {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        let _kept = clean_one_track(mut doc, track, has_attachments, quiet)?
+    }
+    let left = false
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id == matroska2.schema.TRACK_ENTRY_ID {
+            left = true
+        }
+    }
+    if !left {
+        return -19
+    }
+    0
+}
+
+fn track_type_of(doc: ebml2.element.Document, tracks: corec.node.NodeId, number: u64) -> u64 {
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        if (child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0) == number {
+            return child_uint(doc, track, matroska2.schema.TRACK_TYPE_ID)?? 0
+        }
+    }
+    0
+}
+
+fn note_laced(mut laced: Vec<bool>, track: u64) {
+    while laced.len() <= track {
+        laced.push(false)
+    }
+    laced[track] = true
+}
+
+fn patch_block(mut doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool, force_key: bool, mut laced: Vec<bool>) {
+    let body = ebml2.element.Document.body(doc, id)
+    let parsed = try {
+        matroska2.block.parse_block(body.bytes.clone(), is_simple)?
+    } catch {
+        u => return,
+    }
+    let frames = matroska2.block.block_get_frame_count(parsed.clone())
+    if frames > 1 {
+        note_laced(mut laced, parsed.track_number)
+    }
+    if force_key {
+        let changed = false
+        if !parsed.is_keyframe {
+            matroska2.block.block_set_keyframe(mut parsed, true)
+            changed = true
+        }
+        if parsed.is_discardable {
+            matroska2.block.block_set_discardable(mut parsed, false)
+            changed = true
+        }
+        if changed {
+            let rendered = try {
+                matroska2.block.render_block(mut parsed)?
+            } catch {
+                u => return,
+            }
+            ebml2.scalar.set_binary(mut doc, id, rendered)
+        }
+    }
+}
+
+fn link_clusters(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32, quiet: bool, unsafe: bool) -> Vec<bool> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let laced: Vec<bool> = []
+    let i = 0
+    while i < clusters.len() {
+        let _kept = reduce_size(mut doc, clusters[i], reg, profile, quiet, unsafe)?
+        i = i + 1
+    }
+    let i = 0
+    while i < clusters.len() {
+        let cluster = clusters[i]
+        for child in kids(doc, cluster) {
+            let eid = ebml2.element.Document.body(doc, child).ebml_id
+            if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+                let number = try {
+                    matroska2.block.block_track_num(matroska2.block.parse_block(ebml2.element.Document.body(doc, child).bytes.clone(), true)?)
+                } catch {
+                    u => 0,
+                }
+                let kind = track_type_of(doc, tracks, number)
+                let force = kind == 2 || kind == 0x11
+                patch_block(mut doc, child, true, force, mut laced)
+            } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                for g in kids(doc, child) {
+                    if ebml2.element.Document.body(doc, g).ebml_id == matroska2.schema.BLOCK_ID {
+                        let number = try {
+                            matroska2.block.block_track_num(matroska2.block.parse_block(ebml2.element.Document.body(doc, g).bytes.clone(), false)?)
+                        } catch {
+                            u => 0,
+                        }
+                        let kind = track_type_of(doc, tracks, number)
+                        let force = kind == 2 || kind == 0x11
+                        patch_block(mut doc, g, false, force, mut laced)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    laced
+}
+
+fn apply_lacing_flags(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, laced: Vec<bool>) {
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
+        let is_laced = number < laced.len() && laced[number]
+        if is_laced {
+            delete_children_id(mut doc, track, matroska2.schema.FLAG_LACING_ID)
+        } else if find_id(doc, track, matroska2.schema.FLAG_LACING_ID) is .Some(flag) {
+            set_existing_uint(mut doc, flag, 0)
+        } else {
+            let _id = make_uint(mut doc, track, matroska2.schema.FLAG_LACING_ID, 0)
+        }
+        if find_id(doc, track, matroska2.schema.CODEC_PRIVATE_ID) is .Some(codec_priv) {
+            if ebml2.element.Document.body(doc, codec_priv).data_size == 0 {
+                delete_node(mut doc, codec_priv)
+            }
+        }
+    }
+}
+
+fn main_track_number(doc: ebml2.element.Document, tracks: corec.node.NodeId) -> Option<u64> {
+    let audio = 0u64
+    let have_audio = false
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        let kind = child_uint(doc, track, matroska2.schema.TRACK_TYPE_ID)?? 0
+        let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
+        if kind == 1 {
+            return .Some(number)
+        }
+        if kind == 2 && !have_audio {
+            audio = number
+            have_audio = true
+        }
+    }
+    if have_audio {
+        return .Some(audio)
+    }
+    .None
+}
+
+struct CueRef {
+    point: corec.node.NodeId,
+    cluster_index: u64,
+}
+
+fn block_is_key(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool, group: corec.node.NodeId) -> bool {
+    if !is_simple {
+        if find_id(doc, group, matroska2.schema.REFERENCE_BLOCK_ID) is .Some(_) {
+            return false
+        }
+    }
+    let parsed = try {
+        matroska2.block.parse_block(ebml2.element.Document.body(doc, id).bytes.clone(), is_simple)?
+    } catch {
+        u => return false,
+    }
+    if is_simple {
+        return parsed.is_keyframe
+    }
+    true
+}
+
+fn block_local_ts(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool) -> i64 {
+    let parsed = try {
+        matroska2.block.parse_block(ebml2.element.Document.body(doc, id).bytes.clone(), is_simple)?
+    } catch {
+        u => return 0,
+    }
+    parsed.local_timestamp
+}
+
+fn block_track(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool) -> u64 {
+    let parsed = try {
+        matroska2.block.parse_block(ebml2.element.Document.body(doc, id).bytes.clone(), is_simple)?
+    } catch {
+        u => return 0,
+    }
+    parsed.track_number
+}
+
+fn generate_cues(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, seg_scale: i64, total_size: i64, phase: i32, phases: i32, quiet: bool) -> Vec<CueRef> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<CueRef> = []
+    let main = main_track_number(doc, tracks)
+    if main is .None {
+        return out
+    }
+    let track_num = match main {
+        .Some(n) => n,
+        .None => return out,
+    }
+    let cues = ebml2.element.Document.create(mut doc, matroska2.schema.CUES_ID, ebml2.context.KIND_MASTER)
+    let _ = ebml2.master.use_checksum(mut doc, cues, true)
+    if !quiet {
+        write_err("Generating Cues from scratch\r\n")?
+    }
+    let prev = INVALID_TS
+    let i = 0
+    while i < clusters.len() {
+        show_progress(phase, phases, ebml2.element.element_position(doc, clusters[i]), total_size, quiet)?
+        let raw = child_uint(doc, clusters[i], matroska2.schema.TIMESTAMP_ID)?? 0
+        for child in kids(doc, clusters[i]) {
+            let eid = ebml2.element.Document.body(doc, child).ebml_id
+            let block_id = child
+            let is_simple = eid == matroska2.schema.SIMPLE_BLOCK_ID
+            let usable = false
+            if is_simple {
+                usable = block_is_key(doc, child, true, child) && block_track(doc, child, true) == track_num
+            } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                    block_id = block
+                    usable = block_is_key(doc, block, false, child) && block_track(doc, block, false) == track_num
+                }
+            }
+            if !usable {
+                continue
+            }
+            let local = block_local_ts(doc, block_id, is_simple)
+            let block_ns = (raw.to_i64() + local) * seg_scale
+            if prev != INVALID_TS && block_ns - prev < CUE_GAP_NS {
+                break
+            }
+            let point = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_POINT_ID, ebml2.context.KIND_MASTER)
+            add_child(mut doc, cues, point)
+            let cue_time = raw.to_i64() + local
+            if cue_time < 0 {
+                let _t = make_uint(mut doc, point, matroska2.schema.CUE_TIME_ID, 0)
+            } else {
+                let _t = make_uint(mut doc, point, matroska2.schema.CUE_TIME_ID, cue_time.to_u64())
+            }
+            let positions = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_TRACK_POSITIONS_ID, ebml2.context.KIND_MASTER)
+            add_child(mut doc, point, positions)
+            let _tr = make_uint(mut doc, positions, matroska2.schema.CUE_TRACK_ID, track_num)
+            let _cp = make_uint(mut doc, positions, matroska2.schema.CUE_CLUSTER_POSITION_ID, 0)
+            out.push(CueRef { point: point, cluster_index: i })
+            prev = block_ns
+            break
+        }
+        i = i + 1
+    }
+    end_progress(phase, phases, quiet)?
+    if out.len() == 0 {
+        delete_node(mut doc, cues)
+        return out
+    }
+    out
+}
+
+fn cues_master(doc: ebml2.element.Document, cues: Vec<CueRef>) -> Option<corec.node.NodeId> {
+    if cues.len() == 0 {
+        return .None
+    }
+    corec.node.NodeTree.parent(doc.tree, cues[0].point)
+}
+
+fn update_element_size(mut doc: ebml2.element.Document, id: corec.node.NodeId) -> i64 fails { ebml2.master.MasterError } {
+    ebml2.master.update_size(mut doc, id, false)?
+}
+
+fn element_full(mut doc: ebml2.element.Document, id: corec.node.NodeId) -> i64 fails { ebml2.master.MasterError } {
+    let _ = update_element_size(mut doc, id)?
+    ebml2.element.full_size(doc, id, false)
+}
+
+fn place(mut doc: ebml2.element.Document, id: corec.node.NodeId, at: i64) -> i64 fails { ebml2.master.MasterError } {
+    fill_tree_defaults(mut doc, id)
+    let full = element_full(mut doc, id)?
+    let id_len = ebml2.vint.id_length(ebml2.element.Document.body(doc, id).ebml_id).to_i64()
+    ebml2.element.force_position(mut doc, id, at, at + id_len, at + full)
+    full
+}
+
+fn set_prev_size(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, prev_full: u64) {
+    delete_children_id(mut doc, cluster, matroska2.schema.PREV_SIZE_ID)
+    let prev = ebml2.element.Document.create(mut doc, matroska2.schema.PREV_SIZE_ID, ebml2.context.KIND_UINT)
+    ebml2.scalar.set_uint(mut doc, prev, prev_full)
+    mark_uint(mut doc, prev)
+    if find_id(doc, cluster, matroska2.schema.TIMESTAMP_ID) is .Some(ts) {
+        if ebml2.element.next_sibling(doc, ts) is .Some(nxt) {
+            move_before(mut doc, cluster, prev, nxt)
+            return
+        }
+    }
+    add_child(mut doc, cluster, prev)
+}
+
+fn set_cue_cluster_pos(mut doc: ebml2.element.Document, point: corec.node.NodeId, relative: u64) {
+    if find_id(doc, point, matroska2.schema.CUE_TRACK_POSITIONS_ID) is .Some(pos) {
+        if find_id(doc, pos, matroska2.schema.CUE_CLUSTER_POSITION_ID) is .Some(cluster_pos) {
+            set_existing_uint(mut doc, cluster_pos, relative)
+        }
+    }
+}
+
+fn fill_seek(mut doc: ebml2.element.Document, seek_head: corec.node.NodeId, target_id: u32, relative: u64, unsafe: bool) fails { ebml2.vint.VintError } {
+    let seek = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_ID, ebml2.context.KIND_MASTER)
+    if !unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, seek, true)
+    }
+    add_child(mut doc, seek_head, seek)
+    let id_bytes = ebml2.vint.write_ebml_id(target_id)?
+    let _id = make_binary(mut doc, seek, matroska2.schema.SEEK_ID_ID, id_bytes)
+    let _pos = make_uint(mut doc, seek, matroska2.schema.SEEK_POSITION_ID, relative)
+}
+
+fn clear_children(mut doc: ebml2.element.Document, id: corec.node.NodeId) {
+    ebml2.element.clear_children(mut doc, id)
+}
+
+fn seek_relative(at: i64, seg_data: i64) -> u64 {
+    if at >= seg_data {
+        (at - seg_data).to_u64()
+    } else {
+        0
+    }
+}
+
+fn refresh_seeks(mut doc: ebml2.element.Document, seek_head: corec.node.NodeId, info: corec.node.NodeId, tracks: Option<corec.node.NodeId>, chapters: Option<corec.node.NodeId>, attachments: Option<corec.node.NodeId>, tags: Option<corec.node.NodeId>, cues: Option<corec.node.NodeId>, cluster: Option<corec.node.NodeId>, seg_data: i64, unsafe: bool) fails { ebml2.vint.VintError } {
+    clear_children(mut doc, seek_head)
+    fill_seek(mut doc, seek_head, matroska2.schema.INFO_ID, seek_relative(ebml2.element.element_position(doc, info), seg_data), unsafe)?
+    if tracks is .Some(id) {
+        fill_seek(mut doc, seek_head, matroska2.schema.TRACKS_ID, seek_relative(ebml2.element.element_position(doc, id), seg_data), unsafe)?
+    }
+    if chapters is .Some(id) {
+        fill_seek(mut doc, seek_head, matroska2.schema.CHAPTERS_ID, seek_relative(ebml2.element.element_position(doc, id), seg_data), unsafe)?
+    }
+    if attachments is .Some(id) {
+        fill_seek(mut doc, seek_head, matroska2.schema.ATTACHMENTS_ID, seek_relative(ebml2.element.element_position(doc, id), seg_data), unsafe)?
+    }
+    if tags is .Some(id) {
+        fill_seek(mut doc, seek_head, matroska2.schema.TAGS_ID, seek_relative(ebml2.element.element_position(doc, id), seg_data), unsafe)?
+    }
+    if cues is .Some(id) {
+        fill_seek(mut doc, seek_head, matroska2.schema.CUES_ID, seek_relative(ebml2.element.element_position(doc, id), seg_data), unsafe)?
+    }
+    if cluster is .Some(id) {
+        fill_seek(mut doc, seek_head, matroska2.schema.CLUSTER_ID, seek_relative(ebml2.element.element_position(doc, id), seg_data), unsafe)?
+    }
+}
+
+fn layout(mut doc: ebml2.element.Document, seek_head: corec.node.NodeId, void_elt: corec.node.NodeId, info: corec.node.NodeId, tracks: Option<corec.node.NodeId>, chapters: Option<corec.node.NodeId>, attachments: Option<corec.node.NodeId>, tags: Option<corec.node.NodeId>, cues_id: Option<corec.node.NodeId>, cue_refs: Vec<CueRef>, clusters: Vec<corec.node.NodeId>, seg_data: i64, unsafe: bool) fails { ebml2.master.MasterError, ebml2.vint.VintError } {
+    let guard: u64 = 0
+    while guard < 12 {
+        guard = guard + 1
+        let i = 0
+        let prev_full = -1i64
+        while i < clusters.len() {
+            if !unsafe && i > 0 && prev_full >= 0 {
+                set_prev_size(mut doc, clusters[i], prev_full.to_u64())
+            } else {
+                delete_children_id(mut doc, clusters[i], matroska2.schema.PREV_SIZE_ID)
+            }
+            prev_full = element_full(mut doc, clusters[i])?
+            i = i + 1
+        }
+        let pos = seg_data
+        pos = pos + place(mut doc, seek_head, pos)?
+        pos = pos + place(mut doc, void_elt, pos)?
+        pos = pos + place(mut doc, info, pos)?
+        if tracks is .Some(id) {
+            pos = pos + place(mut doc, id, pos)?
+        }
+        if chapters is .Some(id) {
+            pos = pos + place(mut doc, id, pos)?
+        }
+        if attachments is .Some(id) {
+            pos = pos + place(mut doc, id, pos)?
+        }
+        if tags is .Some(id) {
+            pos = pos + place(mut doc, id, pos)?
+        }
+        if cues_id is .Some(id) {
+            pos = pos + place(mut doc, id, pos)?
+        }
+        let i = 0
+        while i < clusters.len() {
+            pos = pos + place(mut doc, clusters[i], pos)?
+            i = i + 1
+        }
+        let cue_list = cue_refs.clone()
+        for cue in cue_list {
+            let cluster_at = ebml2.element.element_position(doc, clusters[cue.cluster_index])
+            let relative = if cluster_at >= seg_data { (cluster_at - seg_data).to_u64() } else { 0 }
+            set_cue_cluster_pos(mut doc, cue.point, relative)
+        }
+        refresh_seeks(mut doc, seek_head, info, tracks, chapters, attachments, tags, cues_id, if clusters.len() > 0 { .Some(clusters[0]) } else { .None }, seg_data, unsafe)?
+        let _ = element_full(mut doc, seek_head)?
+        if cues_id is .Some(id) {
+            let _ = element_full(mut doc, id)?
+        }
+    }
+}
+
+fn render_to(mut doc: ebml2.element.Document, id: corec.node.NodeId, mut stream: corec.stream.MemStream, with_default: bool) fails { ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let _ = ebml2.render.render(mut doc, id, mut stream, with_default, false)?
+}
+
+fn build_head(mut doc: ebml2.element.Document, profile: u32, unsafe: bool) -> corec.node.NodeId {
+    let head = ebml2.element.Document.create(mut doc, ebml2.context.EBML_HEAD_ID, ebml2.context.KIND_MASTER)
+    if !unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, head, true)
+    }
+    let doc_type = if profile == matroska2.schema.PROFILE_WEBM { "webm" } else { "matroska" }
+    let _t = make_text(mut doc, head, ebml2.context.EBML_DOCTYPE_ID, doc_type)
+    let version: u64 = if profile == matroska2.schema.PROFILE_MATROSKA_V3 { 3 }
+        else if profile == matroska2.schema.PROFILE_MATROSKA_V4 { 4 }
+        else if profile == matroska2.schema.PROFILE_MATROSKA_V5 { 5 }
+        else if profile == matroska2.schema.PROFILE_MATROSKA_V2 || profile == matroska2.schema.PROFILE_WEBM { 2 }
+        else { 1 }
+    let _v = make_uint(mut doc, head, ebml2.context.EBML_DOCTYPE_VERSION_ID, version)
+    let _r = make_uint(mut doc, head, ebml2.context.EBML_DOCTYPE_READ_VERSION_ID, version)
+    head
+}
+
+fn apply_info_apps(mut doc: ebml2.element.Document, info: corec.node.NodeId, flags: Phase1Flags) fails { ebml2.scalar.ScalarError } {
+    let muxing = child_text(doc, info, matroska2.schema.MUXING_APP_ID)
+    let writing = child_text(doc, info, matroska2.schema.WRITING_APP_ID)
+    let next = writing_app(muxing, writing, flags)
+    if find_id(doc, info, matroska2.schema.MUXING_APP_ID) is .Some(id) {
+        if flags.regression {
+            set_existing_text(mut doc, id, "libebml2 + libmatroska2")
+        } else {
+            set_existing_text(mut doc, id, "libebml2 + libmatroska2")
+        }
+    } else if flags.regression {
+        let _id = make_text(mut doc, info, matroska2.schema.MUXING_APP_ID, "libebml2 + libmatroska2")
+    }
+    if find_id(doc, info, matroska2.schema.WRITING_APP_ID) is .Some(id) {
+        set_existing_text(mut doc, id, next)
+    } else {
+        let _id = make_text(mut doc, info, matroska2.schema.WRITING_APP_ID, next)
+    }
+    // EBML_MasterGetChild updates DateUTC in place. Cite mkclean.c ~2220.
+    if flags.regression || flags.remux_flag || find_id(doc, info, matroska2.schema.DATE_UTC_ID) is .None {
+        let bytes = ebml2.scalar.encode_date(1)?
+        if find_id(doc, info, matroska2.schema.DATE_UTC_ID) is .Some(id) {
+            ebml2.scalar.set_binary(mut doc, id, bytes)
+        } else {
+            let _id = make_binary(mut doc, info, matroska2.schema.DATE_UTC_ID, bytes)
+        }
+    }
+}
+
+fn bump_cluster_timestamp(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, prev: i64) -> (i64, bool) {
+    let raw = child_uint(doc, cluster, matroska2.schema.TIMESTAMP_ID)?? 0
+    let now = raw.to_i64()
+    if prev != INVALID_TS && prev >= now {
+        if find_id(doc, cluster, matroska2.schema.TIMESTAMP_ID) is .Some(ts) {
+            let bumped = prev + 1
+            if bumped < 0 {
+                set_existing_uint(mut doc, ts, 0)
+            } else {
+                set_existing_uint(mut doc, ts, bumped.to_u64())
+            }
+            return (bumped, true)
+        }
+    }
+    (now, false)
+}
+
+fn same_path(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    let left = a.clone()
+    let right = b.clone()
+    if left.starts_with("./") {
+        left = left[2..left.len()].clone()
+    }
+    if right.starts_with("./") {
+        right = right[2..right.len()].clone()
+    }
+    left == right
+}
+
+/// Hard links and relative aliases share dev+ino. A missing path is not the same file.
+/// An all-zero inode is not an identity (MemFs). Cite std.sys.Stat.file_id.
+fn same_inode(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let left = try {
+        std.sys.Fs.lstat(a)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let right = try {
+        std.sys.Fs.lstat(b)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if std.sys.Stat.file_id(left) is .Some(l) {
+        if std.sys.Stat.file_id(right) is .Some(r) {
+            return l == r
+        }
+    }
+    false
+}
+
+test "distinct mem paths are not the same inode" {
+    provide { std.sys.MemFs } {
+        let raw: Vec<u8> = []
+        raw.push(1u8)
+        std.sys.Fs.write("a.mkv", raw.clone())?
+        std.sys.Fs.write("b.mkv", raw)?
+        assert same_inode("a.mkv", "b.mkv") == false
+        assert same_inode("missing.mkv", "a.mkv") == false
+    }
+}
+
+fn erase_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.remove(path)?
+    }
+}
+
+fn set_output_mode(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    try {
+        std.sys.set_file_mode(fd, 420u32)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+    if !ebml2.parse.buffer_starts_with_ebml_head(data) {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return RemuxOutput { code: -4, bytes: [] }
+    }
+    let reg = ebml2.context.Registry.new()
+    matroska2.schema.register_matroska(mut reg)
+    let doc = ebml2.element.Document.new()
+    let found = ebml2.parse.find_next_element(mut doc, data, 0, corec.error.INVALID_FILEPOS, false, reg)?
+    if found.found is .None {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return RemuxOutput { code: -4, bytes: [] }
+    }
+    let head = match found.found {
+        .Some(id) => id,
+        .None => return RemuxOutput { code: -4, bytes: [] },
+    }
+    if ebml2.element.Document.body(doc, head).ebml_id != ebml2.context.EBML_HEAD_ID {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return RemuxOutput { code: -4, bytes: [] }
+    }
+    load_value(mut doc, head, data, reg)?
+    let doc_type = "".clone()
+    let doc_read = 1u64
+    let saw_doc_read = false
+    for child in kids(doc, head) {
+        let body = ebml2.element.Document.body(doc, child)
+        if body.ebml_id == ebml2.context.EBML_READ_VERSION_ID && body.uint_value > 1 {
+            let msg = "EBML Read version ".clone()
+            msg.push(u64_dec(body.uint_value))
+            msg.push(" not supported\r\n")
+            write_err(msg)?
+            return RemuxOutput { code: -5, bytes: [] }
+        }
+        if body.ebml_id == ebml2.context.EBML_MAX_ID_LENGTH_ID && body.uint_value > 4 {
+            let msg = "EBML Max ID Length ".clone()
+            msg.push(u64_dec(body.uint_value))
+            msg.push(" not supported\r\n")
+            write_err(msg)?
+            return RemuxOutput { code: -5, bytes: [] }
+        }
+        if body.ebml_id == ebml2.context.EBML_MAX_SIZE_LENGTH_ID && body.uint_value > 8 {
+            let msg = "EBML Max Coded Size ".clone()
+            msg.push(u64_dec(body.uint_value))
+            msg.push(" not supported\r\n")
+            write_err(msg)?
+            return RemuxOutput { code: -5, bytes: [] }
+        }
+        if body.ebml_id == ebml2.context.EBML_DOCTYPE_ID {
+            doc_type = body.text.clone()
+        }
+        if body.ebml_id == ebml2.context.EBML_DOCTYPE_READ_VERSION_ID {
+            saw_doc_read = true
+            doc_read = body.uint_value
+            if body.uint_value > 2 {
+                let msg = "EBML Read version ".clone()
+                msg.push(u64_dec(body.uint_value))
+                msg.push(" not supported\r\n")
+                write_err(msg)?
+                return RemuxOutput { code: -5, bytes: [] }
+            }
+        }
+    }
+    let profile = 0u32
+    if doc_type == "matroska" {
+        profile = matroska2.schema.PROFILE_MATROSKA_V1
+    } else if doc_type == "webm" {
+        profile = matroska2.schema.PROFILE_WEBM
+    } else if doc_type.len() > 0 {
+        let msg = "EBML DocType '".clone()
+        msg.push(doc_type)
+        msg.push("' not supported\r\n")
+        write_err(msg)?
+        return RemuxOutput { code: -5, bytes: [] }
+    }
+    let doc_version = if saw_doc_read { doc_read } else { 1 }
+    if profile == matroska2.schema.PROFILE_MATROSKA_V1 && doc_version == 2 {
+        profile = matroska2.schema.PROFILE_MATROSKA_V2
+    } else if profile == matroska2.schema.PROFILE_MATROSKA_V1 && doc_version == 3 {
+        profile = matroska2.schema.PROFILE_MATROSKA_V3
+    } else if profile == matroska2.schema.PROFILE_MATROSKA_V1 && doc_version == 4 {
+        profile = matroska2.schema.PROFILE_MATROSKA_V4
+    } else if profile == matroska2.schema.PROFILE_MATROSKA_V1 && doc_version == 5 {
+        profile = matroska2.schema.PROFILE_MATROSKA_V5
+    }
+    let head_end = ebml2.element.end_position(doc, head)
+    let scan = if head_end > 0 { head_end.to_u64() } else { 0 }
+    let segment = corec.node.NodeId { index: 0, generation: 0 }
+    let have_segment = false
+    let pos = scan
+    while pos < data.len() {
+        let next = ebml2.parse.find_next_element(mut doc, data, pos, corec.error.INVALID_FILEPOS, true, reg)?
+        if next.found is .None {
+            break
+        }
+        let elt = match next.found {
+            .Some(id) => id,
+            .None => break,
+        }
+        let eid = ebml2.element.Document.body(doc, elt).ebml_id
+        if eid == matroska2.schema.SEGMENT_ID {
+            segment = elt
+            have_segment = true
+            break
+        }
+        if eid == ebml2.context.EBML_VOID_ID || eid == ebml2.context.EBML_CRC_ID {
+            let end = ebml2.element.end_position(doc, elt)
+            if end <= pos.to_i64() {
+                break
+            }
+            pos = end.to_u64()
+            continue
+        }
+        break
+    }
+    if !have_segment {
+        return RemuxOutput { code: -5, bytes: [] }
+    }
+    let seg_body = ebml2.element.Document.body(doc, segment)
+    let total_size = if seg_body.is_finite { seg_body.end_position } else { data.len().to_i64() }
+    let original_segment_data = if seg_body.is_finite && seg_body.data_size >= 0 { seg_body.data_size } else { -1 }
+    let phases = 3
+    let info: Option<corec.node.NodeId> = .None
+    let tracks: Option<corec.node.NodeId> = .None
+    let chapters: Option<corec.node.NodeId> = .None
+    let tags: Option<corec.node.NodeId> = .None
+    let attachments: Option<corec.node.NodeId> = .None
+    let clusters: Vec<corec.node.NodeId> = []
+    let seg_limit = if seg_body.is_finite { seg_body.end_position } else { data.len().to_i64() }
+    let cursor = ebml2.element.data_position(doc, segment).to_u64()
+    while cursor < seg_limit.to_u64() && cursor < data.len() {
+        let next = ebml2.parse.find_next_element(mut doc, data, cursor, seg_limit, true, reg)?
+        if next.upper_levels > 0 || next.found is .None {
+            break
+        }
+        let elt = match next.found {
+            .Some(id) => id,
+            .None => break,
+        }
+        show_progress(1, phases, ebml2.element.element_position(doc, elt), total_size, flags.quiet)?
+        let eid = ebml2.element.Document.body(doc, elt).ebml_id
+        if eid == matroska2.schema.INFO_ID || eid == matroska2.schema.TRACKS_ID || eid == matroska2.schema.CHAPTERS_ID || eid == matroska2.schema.TAGS_ID || eid == matroska2.schema.ATTACHMENTS_ID || eid == matroska2.schema.CLUSTER_ID || (eid == matroska2.schema.CUES_ID && flags.keep_cues) {
+            load_value(mut doc, elt, data, reg)?
+        }
+        if eid == matroska2.schema.INFO_ID {
+            info = .Some(elt)
+        } else if eid == matroska2.schema.TRACKS_ID {
+            tracks = .Some(elt)
+        } else if eid == matroska2.schema.CHAPTERS_ID && !flags.live {
+            chapters = .Some(elt)
+        } else if eid == matroska2.schema.TAGS_ID && !flags.live {
+            tags = .Some(elt)
+        } else if eid == matroska2.schema.ATTACHMENTS_ID && !flags.live {
+            attachments = .Some(elt)
+        } else if eid == matroska2.schema.CLUSTER_ID {
+            delete_children_id(mut doc, elt, matroska2.schema.POSITION_ID)
+            delete_children_id(mut doc, elt, matroska2.schema.PREV_SIZE_ID)
+            clusters.push(elt)
+        } else if !(eid == matroska2.schema.CUES_ID && flags.keep_cues) {
+            delete_node(mut doc, elt)
+        }
+        let end = ebml2.element.end_position(doc, elt)
+        if end <= cursor.to_i64() {
+            break
+        }
+        cursor = end.to_u64()
+    }
+    end_progress(1, phases, flags.quiet)?
+    if info is .None {
+        write_err("The source Segment has no Segment Info section\r\n")?
+        return RemuxOutput { code: -6, bytes: [] }
+    }
+    let info_id = match info {
+        .Some(id) => id,
+        .None => return RemuxOutput { code: -6, bytes: [] },
+    }
+    if tracks is .None && clusters.len() > 0 {
+        write_err("The source Segment has no Track Info section\r\n")?
+        return RemuxOutput { code: -7, bytes: [] }
+    }
+    let has_attachments = attachments is .Some(_)
+    if tracks is .Some(track_id) {
+        let cleaned = clean_tracks(mut doc, track_id, has_attachments, flags.quiet)?
+        if cleaned != 0 {
+            write_err("No Tracks left to use!\r\n")?
+            return RemuxOutput { code: cleaned, bytes: [] }
+        }
+        if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, track_id, true)
+            for track in kids(doc, track_id) {
+                if ebml2.element.Document.body(doc, track).ebml_id == matroska2.schema.TRACK_ENTRY_ID {
+                    let _ = ebml2.master.use_checksum(mut doc, track, true)
+                }
+            }
+        }
+    }
+    if !flags.unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, info_id, true)
+    }
+    let old_scale = child_uint(doc, info_id, matroska2.schema.TIMESTAMP_SCALE_ID)?? 1000000
+    let scale = old_scale
+    while scale < MIN_TIMESTAMP_SCALE {
+        scale = scale * 2
+    }
+    if find_id(doc, info_id, matroska2.schema.TIMESTAMP_SCALE_ID) is .Some(ts) {
+        set_existing_uint(mut doc, ts, scale)
+    } else {
+        let _id = make_uint(mut doc, info_id, matroska2.schema.TIMESTAMP_SCALE_ID, scale)
+    }
+    reorder_info(mut doc, info_id)
+    let _kept = reduce_size(mut doc, info_id, reg, profile, flags.quiet, flags.unsafe)?
+    apply_info_apps(mut doc, info_id, flags)?
+    if tags is .Some(id) && !flags.unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, id, true)
+    }
+    if chapters is .Some(id) && !flags.unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, id, true)
+    }
+    if attachments is .Some(id) && !flags.unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, id, true)
+    }
+    let laced: Vec<bool> = []
+    if tracks is .Some(track_id) {
+        laced = link_clusters(mut doc, clusters.clone(), track_id, reg, profile, flags.quiet, flags.unsafe)?
+        apply_lacing_flags(mut doc, track_id, laced)
+    } else {
+        let i = 0
+        while i < clusters.len() {
+            let _k = reduce_size(mut doc, clusters[i], reg, profile, flags.quiet, flags.unsafe)?
+            i = i + 1
+        }
+    }
+    let cue_refs: Vec<CueRef> = []
+    if clusters.len() > 1 && tracks is .Some(track_id) {
+        cue_refs = generate_cues(mut doc, clusters.clone(), track_id, scale.to_i64(), total_size, 2, phases, flags.quiet)?
+    } else {
+        end_progress(2, phases, flags.quiet)?
+    }
+    let cues_id = cues_master(doc, cue_refs.clone())
+    if tracks is .Some(track_id) {
+        let _k = reduce_size(mut doc, track_id, reg, profile, flags.quiet, flags.unsafe)?
+    }
+    if tags is .Some(id) {
+        let _k = reduce_size(mut doc, id, reg, profile, flags.quiet, flags.unsafe)?
+        if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, id, true)
+        }
+    }
+    if chapters is .Some(id) {
+        let _k = reduce_size(mut doc, id, reg, profile, flags.quiet, flags.unsafe)?
+    }
+    if attachments is .Some(id) {
+        let _k = reduce_size(mut doc, id, reg, profile, flags.quiet, flags.unsafe)?
+    }
+    if cues_id is .Some(id) {
+        let _k = reduce_size(mut doc, id, reg, profile, flags.quiet, flags.unsafe)?
+        if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, id, true)
+        }
+    }
+    let seek_head = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_HEAD_ID, ebml2.context.KIND_MASTER)
+    if !flags.unsafe {
+        let _ = ebml2.master.use_checksum(mut doc, seek_head, true)
+    }
+    let void_elt = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VOID_ID, ebml2.context.KIND_VOID)
+    let extra = EXTRA_SEEK_SPACE * 2
+    if tags is .None {
+        extra = extra + EXTRA_SEEK_SPACE
+    }
+    if attachments is .None {
+        extra = extra + EXTRA_SEEK_SPACE
+    }
+    if chapters is .None {
+        extra = extra + EXTRA_SEEK_SPACE
+    }
+    let _ok = ebml2.void.void_set_full_size(mut doc, void_elt, extra)
+    let out_head = build_head(mut doc, profile, flags.unsafe)
+    let head_full = element_full(mut doc, out_head)?
+    let size_len = if original_segment_data >= 0 {
+        ebml2.vint.coded_size_length(original_segment_data, 0, true)
+    } else {
+        8u8
+    }
+    let seg_id_len = ebml2.vint.id_length(matroska2.schema.SEGMENT_ID).to_i64()
+    let seg_data = head_full + seg_id_len + size_len.to_i64()
+    layout(mut doc, seek_head, void_elt, info_id, tracks, chapters, attachments, tags, cues_id, cue_refs.clone(), clusters.clone(), seg_data, flags.unsafe)?
+    let stream = corec.stream.MemStream.new()
+    render_to(mut doc, out_head, mut stream, true)?
+    let body_end = seg_data
+    body_end = body_end + element_full(mut doc, seek_head)?
+    body_end = body_end + element_full(mut doc, void_elt)?
+    body_end = body_end + element_full(mut doc, info_id)?
+    if tracks is .Some(id) {
+        body_end = body_end + element_full(mut doc, id)?
+    }
+    if chapters is .Some(id) {
+        body_end = body_end + element_full(mut doc, id)?
+    }
+    if attachments is .Some(id) {
+        body_end = body_end + element_full(mut doc, id)?
+    }
+    if tags is .Some(id) {
+        body_end = body_end + element_full(mut doc, id)?
+    }
+    if cues_id is .Some(id) {
+        body_end = body_end + element_full(mut doc, id)?
+    }
+    let i = 0
+    while i < clusters.len() {
+        body_end = body_end + element_full(mut doc, clusters[i])?
+        i = i + 1
+    }
+    let segment_data_size = body_end - seg_data
+    let segment = ebml2.element.Document.create(mut doc, matroska2.schema.SEGMENT_ID, ebml2.context.KIND_MASTER)
+    ebml2.element.force_size(mut doc, segment, segment_data_size)
+    let use_len = size_len
+    let minimal = ebml2.vint.coded_size_length(segment_data_size, 0, true)
+    if minimal > use_len {
+        use_len = minimal
+    }
+    ebml2.element.set_size_length(mut doc, segment, use_len)
+    let _ = ebml2.render.render_head(mut doc, segment, mut stream, false)?
+    render_to(mut doc, seek_head, mut stream, false)?
+    render_to(mut doc, void_elt, mut stream, false)?
+    render_to(mut doc, info_id, mut stream, false)?
+    if tracks is .Some(id) {
+        render_to(mut doc, id, mut stream, false)?
+    }
+    if chapters is .Some(id) {
+        render_to(mut doc, id, mut stream, false)?
+    }
+    if attachments is .Some(id) {
+        render_to(mut doc, id, mut stream, false)?
+    }
+    if tags is .Some(id) {
+        render_to(mut doc, id, mut stream, false)?
+    }
+    if cues_id is .Some(id) {
+        render_to(mut doc, id, mut stream, false)?
+    }
+    let prev_ts = INVALID_TS
+    let i = 0
+    while i < clusters.len() {
+        show_progress(phases, phases, ebml2.element.element_position(doc, clusters[i]), total_size, flags.quiet)?
+        let bumped = bump_cluster_timestamp(mut doc, clusters[i], prev_ts)
+        prev_ts = bumped.0
+        render_to(mut doc, clusters[i], mut stream, false)?
+        i = i + 1
+    }
+    end_progress(phases, phases, flags.quiet)?
+    if !flags.quiet {
+        let done = "Finished cleaning & optimizing \"".clone()
+        done.push(dst_name)
+        done.push("\"\r\n")
+        write_err(done)?
+    }
+    RemuxOutput { code: 0, bytes: corec.stream.MemStream.into_bytes(move stream) }
+}
+
+pub fn run_remux(src: str, dst: str, flags: Phase1Flags) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if same_path(src, dst) || same_inode(src, dst) {
+        let msg = "Refusing to remux \"".clone()
+        msg.push(src)
+        msg.push("\" over itself; source and destination are the same file\r\n")
+        write_err(msg)?
+        return -2
+    }
+    let data = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let msg = "Could not open file \"".clone()
+            msg.push(src)
+            msg.push("\" for reading\r\n")
+            write_err(msg)?
+            return -2
+        },
+    }
+    let opened = try {
+        std.sys.Fs.write(dst, [])?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let msg = "Could not open file \"".clone()
+            msg.push(dst)
+            msg.push("\" for writing\r\n")
+            write_err(msg)?
+            return -3
+        },
+    }
+    if !opened {
+        return -3
+    }
+    let output = try {
+        transform(data, dst, flags)?
+    } catch {
+        u => RemuxOutput { code: -5, bytes: [] },
+    }
+    if output.code < 0 {
+        erase_file(dst)?
+        return output.code
+    }
+    std.sys.Fs.write(dst, output.bytes.clone())?
+    set_output_mode(dst)?
+    0
+}
+
+pub fn fold_exit(code: i32) -> u8 {
+    if code < 0 {
+        return (code + 256).to_u8()
+    }
+    if code > 255 {
+        return (code & 255).to_u8()
+    }
+    code.to_u8()
+}
+
+test "writing app regression keeps the lavf source" {
+    let flags = Phase1Flags {
+        regression: true, quiet: false, live: false, unsafe: false, keep_cues: false,
+        remux_flag: false, optimize: false, unoptimize: false,
+    }
+    assert writing_app("Lavf61.7.103", "Lavf61.7.103", flags) == "mkclean regression from Lavf61.7.103"
+}
+
+test "writing app skips a mkclean 0.9 prefix only at the start" {
+    let flags = Phase1Flags {
+        regression: true, quiet: true, live: false, unsafe: false, keep_cues: false,
+        remux_flag: false, optimize: false, unoptimize: false,
+    }
+    let mux = "libebml2 v0.21.3 + libmatroska2 v0.22.3"
+    let writing = "mkclean 0.9.0 o from Lavf61.7.103"
+    let got = writing_app(mux, writing, flags)
+    assert got == "mkclean regression from libebml2 v0.21.3 + libmatroska2 v0.22.3 + mkclean 0.9.0 o from Lavf61.7.103"
+}
+
+test "progress percent is space padded" {
+    assert pad_left(i64_dec(1), 3) == "  1"
+    assert pad_left(i64_dec(11), 3) == " 11"
+    assert pad_left(i64_dec(100), 3) == "100"
+    assert profile_c_name(matroska2.schema.PROFILE_MATROSKA_V2) == "matroska v2"
+    assert fold_exit(-1) == 255
+    assert fold_exit(-2) == 254
+    assert fold_exit(-4) == 252
+    assert fold_exit(-5) == 251
+    assert fold_exit(-6) == 250
+    assert fold_exit(-7) == 249
+    assert fold_exit(-19) == 237
+    assert same_path("in.mkv", "./in.mkv")
+    assert same_path("a.mkv", "b.mkv") == false
+}
+
+test "default flags regression rewrites the ffmpeg corpus" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let flags = Phase1Flags {
+            regression: true, quiet: false, live: false, unsafe: false, keep_cues: false,
+            remux_flag: false, optimize: false, unoptimize: false,
+        }
+        let candidates: Vec<str> = []
+        candidates.push("test-corpus/test-ffmpeg-default.mkv")
+        candidates.push("../blood-mkclean/test-corpus/test-ffmpeg-default.mkv")
+        candidates.push("blood-mkclean/test-corpus/test-ffmpeg-default.mkv")
+        let src = "".clone()
+        for p in candidates {
+            if std.sys.Fs.exists(p)? {
+                src = p.clone()
+                break
+            }
+        }
+        assert src.len() > 0
+        let code = run_remux(src, "/tmp/blood-issue36-ffmpeg-default.mkv", flags)?
+        let err_now = std.sys.Stdio.Capture.stderr_text()?
+        if code != 0 {
+            std.sys.write_text("/tmp/blood-issue36-err.txt", err_now)?
+            assert code == 0
+        }
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Generating Cues from scratch")
+        assert err.contains("Finished cleaning & optimizing")
+        assert err.contains("Progress 1/3:")
+        assert err.contains("The Range element at 382")
+        assert !err.contains("stub")
+        assert !err.contains("Processing ")
+        let out = std.sys.Fs.read("/tmp/blood-issue36-ffmpeg-default.mkv")?
+        assert out.len() == 137743
+        assert std.enc.hex_str(std.crypto.sha256(out)) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+test "hard link destination is refused and the source stays" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        raw.push(0x45u8)
+        raw.push(0xDFu8)
+        raw.push(0xA3u8)
+        std.sys.Fs.write("/tmp/blood-issue36-hl-src.mkv", raw.clone())?
+        if std.sys.Fs.exists("/tmp/blood-issue36-hl-dst.mkv")? {
+            std.sys.Fs.remove("/tmp/blood-issue36-hl-dst.mkv")?
+        }
+        let link = std.sys.command("ln")
+        std.sys.arg(mut link, "/tmp/blood-issue36-hl-src.mkv")
+        std.sys.arg(mut link, "/tmp/blood-issue36-hl-dst.mkv")
+        let _ran = std.sys.Process.run(link)?
+        assert same_inode("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv")
+        let flags = Phase1Flags {
+            regression: true, quiet: true, live: false, unsafe: false, keep_cues: false,
+            remux_flag: false, optimize: false, unoptimize: false,
+        }
+        let code = run_remux("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv", flags)?
+        assert code < 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("same file")
+        let kept = std.sys.Fs.read("/tmp/blood-issue36-hl-src.mkv")?
+        assert kept.len() == raw.len()
+        assert kept[0] == 0x1Au8
+        std.sys.Fs.remove("/tmp/blood-issue36-hl-src.mkv")?
+    }
+}
