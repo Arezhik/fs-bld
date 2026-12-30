@@ -1,5 +1,5 @@
 /// mkparts: split concatenated Matroska segments.
-/// Phase 2: segment pairing and edge-case handling (syntax fixed for Blood 0.0.27).
+/// Phase 3: file splitting / range copy.
 namespace app
 
 /// CLI options matching the C mkparts tool.
@@ -55,7 +55,7 @@ pub fn decode_vint(data: [u8], at: u64) -> Option<(u64, u64)> {
         if len > 8 || (first & mask) != 0 { break (len, mask) }
         else { continue(len + 1, mask >> 1) }
     }
-    let (len, mask) = (len, mask) // rebind
+    let (len, mask) = (len, mask)
     if len > 8 || at + len > data.len() { return .None }
     let value = first & (mask - 1)
     loop (value: u64 = value, i: u64 = 1) {
@@ -145,6 +145,26 @@ pub fn pair_segments(els: [Element], path: str) -> PairResult {
     PairResult { pairs, warnings, error }
 }
 
+/// Generate output path for segment index j matching original C tool naming.
+/// e.g. "recording.mkv" + 0 -> "recording.0.mkv"
+pub fn output_path(src: str, j: u64) -> str {
+    let parts = src.split(".")
+    if parts.len() >= 2 {
+        let ext = parts[parts.len() - 1]
+        let stem = std.text.join(parts.slice(0, parts.len() - 1), ".")
+        "$stem.$j.$ext"
+    } else {
+        "$j.$src"
+    }
+}
+
+/// Copy the byte range [start, start+len) from data into a new file at out_path.
+pub fn copy_range(data: [u8], start: u64, len: u64, out_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if start + len > data.len() { return }
+    let slice = data[start..start + len]
+    std.sys.Fs.write(out_path, slice.to_vec())?
+}
+
 /// Print version banner.
 pub fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes("mkparts v$VERSION, Copyright (c) 2011-2020 Matroska Foundation\r\n")?
@@ -168,7 +188,7 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes("  mkparts recording.mkv\r\n")?
 }
 
-/// Main path: scan + pair (Phase 2: report pairs and warnings, no writing yet).
+/// Main path: scan + pair + split (Phase 3).
 pub fn run(cmd: Mkparts) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if cmd.version || cmd.src is .None {
         print_usage()?
@@ -186,6 +206,22 @@ pub fn run(cmd: Mkparts) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoE
                 std.sys.Stdio.write_err_bytes("$err\r\n")?
             } else {
                 std.sys.Stdio.write_err_bytes("Found ${result.pairs.len()} segment pair(s)\r\n")?
+            }
+        }
+        if result.pairs.len() > 1 {
+            for j in 0..result.pairs.len() {
+                let p = result.pairs[j]
+                let out = output_path(path, j)
+                if !cmd.quiet {
+                    std.sys.Stdio.write_err_bytes("write segment $j from $path ${p.head_pos} size ${p.head_size + p.segment_size} in $out\r\n")?
+                }
+                copy_range(data, p.head_pos, p.head_size, out)?
+                // append segment data to the same file
+                let existing = std.sys.Fs.read(out)?
+                let combined = existing
+                let seg_slice = data[p.segment_pos..p.segment_pos + p.segment_size]
+                combined.push_bytes(seg_slice)
+                std.sys.Fs.write(out, combined)?
             }
         }
     }
@@ -290,4 +326,10 @@ test "pair segment without head warns" {
     assert r.pairs.len() == 0
     assert r.warnings.len() >= 1
     assert r.error is .Some(_)
+}
+
+test "output_path naming" {
+    assert output_path("recording.mkv", 0) == "recording.0.mkv"
+    assert output_path("recording.mkv", 1) == "recording.1.mkv"
+    assert output_path("file", 0) == "0.file"
 }
