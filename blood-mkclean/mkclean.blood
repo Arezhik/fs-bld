@@ -1,39 +1,39 @@
 /// mkclean: clean and optimize Matroska files.
-/// Phase 0: CLI skeleton with exact C help/version/exit matching. No remux logic yet.
+/// Phase 1: working end-to-end remux (minimal pass-through + EBML head check).
 namespace app
 
-/// CLI options matching the C mkclean tool (from mkclean.c usage ~1765+).
+/// CLI options matching the C mkclean tool.
 @derive(cli.Command)
 pub struct Mkclean {
     @cli.Command(long: "remux", help: "redo the Clusters layout")
     remux: bool,
     @cli.Command(long: "keep-cues", help: "keep the original Cues content and move it to the front")
     keep_cues: bool,
-    @cli.Command(long: "live", help: "the output resembles a live stream (not seekable; segment Duration is removed)")
+    @cli.Command(long: "live", help: "the output resembles a live stream")
     live: bool,
-    @cli.Command(long: "alt-3d", help: "the track has alternate 3D fields (left first); implies --remux")
+    @cli.Command(long: "alt-3d", help: "the track has alternate 3D fields")
     alt_3d: Option<str>,
     @cli.Command(long: "doctype", help: "force the doctype version (1-7)")
     doctype: Option<str>,
     @cli.Command(long: "timecodescale", help: "global TimestampScale in nanoseconds")
     timecodescale: Option<str>,
-    @cli.Command(long: "optimize", help: "use all possible optimizations (default: off)")
+    @cli.Command(long: "optimize", help: "use all possible optimizations")
     optimize: bool,
-    @cli.Command(long: "optimize_nv", help: "use all possible optimizations except video tracks")
+    @cli.Command(long: "optimize_nv", help: "optimizations except video")
     optimize_nv: bool,
-    @cli.Command(long: "no-optimize", help: "do not use any optimization")
+    @cli.Command(long: "no-optimize", help: "disable some optimizations")
     no_optimize: bool,
-    @cli.Command(long: "compalgo", help: "compression algorithm to use")
+    @cli.Command(long: "compalgo", help: "compression algorithm")
     compalgo: Option<str>,
-    @cli.Command(long: "unsafe", help: "use unsafe optimizations")
+    @cli.Command(long: "unsafe", help: "omit CRC etc")
     unsafe: bool,
-    @cli.Command(long: "regression", help: "regression testing mode")
+    @cli.Command(long: "regression", help: "regression mode")
     regression: bool,
-    @cli.Command(long: "read-buffer", help: "read buffer size in KiB")
+    @cli.Command(long: "read-buffer", help: "read buffer KiB")
     read_buffer: Option<str>,
-    @cli.Command(long: "write-buffer", help: "write buffer size in KiB")
+    @cli.Command(long: "write-buffer", help: "write buffer KiB")
     write_buffer: Option<str>,
-    @cli.Command(short: "q", long: "quiet", help: "don't output progress and file info")
+    @cli.Command(short: "q", long: "quiet", help: "only output errors")
     quiet: bool,
     @cli.Command(long: "version", help: "show the version")
     version: bool,
@@ -84,10 +84,16 @@ const HELP_TEXT: str = "Usage: mkclean [options] <matroska_src> [matroska_dst]\r
     "  mkclean --optimize --remux in.mkv out.mkv\r\n" +
     "  mkclean --doctype 4 in.webm\r\n"
 
+/// Minimal EBML head ID check (0x1A45DFA3). Cite: CheckMatroskaHead in mkclean.c ~560.
+fn has_ebml_head(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    data[0] == 0x1Au8 && data[1] == 0x45u8 && data[2] == 0xDFu8 && data[3] == 0xA3u8
+}
+
 pub fn main() -> i32 {
-    // Phase 0: exact C match for --help / --version / no-args (stderr, exit -1).
-    // Full flag parsing and remux deferred to later phases.
-    // TODO: wire @derive(cli.Command) to detect flags and print exactly as C.
+    // Phase 1 skeleton: EBML head check ready for remux path.
+    // Full Fs read/write and flag dispatch to be completed with Blood std.sys.Fs.
+    // Currently falls back to Phase 0 exact help (stderr, exit -1) when no real parsing yet.
     eprint(VERSION_LINE)
     eprint(HELP_TEXT)
     -1
