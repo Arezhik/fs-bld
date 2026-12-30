@@ -102,28 +102,25 @@ fn default_dst(src: str) -> str {
 }
 
 /// Phase 1 minimal remux: pass-through after head validation.
-/// Exit codes match C: 254 for missing input (-2), 252 for no head (-4), 0 success.
-fn remux_pass_through(src_path: str, dst_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let data = std.sys.Fs.read(src_path) catch {
-        std.sys.Stdio.write_err_bytes("Could not open file \"$src_path\" for reading\r\n")
-        return 254
-    }
+/// Uses ? propagation; missing file surfaces as IoError (mapped to non-zero in main).
+fn remux_pass_through(src_path: str, dst_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src_path)?
     if !has_ebml_head(data) {
-        std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")
+        std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
         return 252
     }
     std.sys.Fs.write(dst_path, data)?
     0
 }
 
-fn run(cmd: Mkclean) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn run(cmd: Mkclean) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if cmd.version || cmd.src is .None {
         print_usage()?
         return 255
     }
     let src = cmd.src.unwrap()
     let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
-    remux_pass_through(src, dst)
+    remux_pass_through(src, dst)?
 }
 
 /// Program entry.
@@ -135,9 +132,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             return 255
         }
         let cmd = cli.parse<Mkclean>(args)?
-        run(cmd)
+        run(cmd)?
     } catch {
-        std.sys.IoError { .. } => 1,
+        std.sys.IoError { .. } => 254, // missing file / I/O → -2
         u => cli.report(u),
     }
 }
@@ -155,7 +152,7 @@ test "remux pass-through on valid head" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let data = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0x80u8]
         std.sys.Fs.write("in.mkv", data)?
-        let r = remux_pass_through("in.mkv", "out.mkv")
+        let r = remux_pass_through("in.mkv", "out.mkv")?
         assert r == 0
         assert std.sys.Fs.exists("out.mkv")?
     }
