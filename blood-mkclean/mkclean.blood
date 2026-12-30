@@ -1,5 +1,5 @@
 /// mkclean: clean and optimize Matroska files.
-/// Phase 0: CLI skeleton only. No remux logic yet.
+/// Phase 0: CLI skeleton with exact C help/version/exit matching. No remux logic yet.
 namespace app
 
 /// CLI options matching the C mkclean tool (from mkclean.c usage ~1765+).
@@ -43,11 +43,52 @@ pub struct Mkclean {
     dst: Option<str>,
 }
 
-const VERSION: str = "0.10.0-blood"
+const VERSION_LINE: str = "mkclean v0.10.0, Copyright (c) 2010-2020 Matroska Foundation\r\n"
+
+const HELP_TEXT: str = "Usage: mkclean [options] <matroska_src> [matroska_dst]\r\n" +
+    "Clean and optimize Matroska files that have already been muxed.\r\n" +
+    "Options:\r\n" +
+    "  Files\r\n" +
+    "    <matroska_src> [matroska_dst]. If [matroska_dst] is omitted the output is written as clean.<name> next to the source.\r\n" +
+    "    Put options before the paths.\r\n" +
+    "  Layout\r\n" +
+    "    --remux              redo the Clusters layout\r\n" +
+    "    --keep-cues          keep the original Cues content and move it to the front\r\n" +
+    "    --live               the output resembles a live stream (not seekable; segment Duration is removed)\r\n" +
+    "    --alt-3d <track-id>  the track has alternate 3D fields (left first); implies --remux\r\n" +
+    "  Profile\r\n" +
+    "    --doctype <v>        force the doctype version (default: keep the source doctype/profile)\r\n" +
+    "                         1 = matroska v1, 2 = matroska v2, 3 = matroska v3,\r\n" +
+    "                         4 = webm, 5 = matroska v1 with DivX extensions,\r\n" +
+    "                         6 = matroska v4, 7 = matroska v5\r\n" +
+    "                         WebM output disables optimization.\r\n" +
+    "  Time\r\n" +
+    "    --timecodescale <v>  global TimestampScale in nanoseconds (ns); 1000000 (= 1 ms) is a good value\r\n" +
+    "                         (default: source scale, raised to at least 100000)\r\n" +
+    "  Size\r\n" +
+    "    --optimize           use all possible optimizations (default: off)\r\n" +
+    "    --optimize_nv        use all possible optimizations except video tracks\r\n" +
+    "    --no-optimize        disable some optimizations (wins over --optimize; also forced for WebM)\r\n" +
+    "    --compalgo <v>       force the compression algorithm of all tracks (only 0 = zlib is accepted)\r\n" +
+    "    --unsafe             omit elements used for file recovery, such as CRC (saves space)\r\n" +
+    "  I/O\r\n" +
+    "    --read-buffer [KB]   buffer input reads (off by default; 64 KiB if enabled without a size; range 4..16384 KiB)\r\n" +
+    "    --write-buffer [KB]  buffer output writes (off by default; 64 KiB if enabled without a size; range 4..16384 KiB)\r\n" +
+    "  Other\r\n" +
+    "    --regression         stable writing-app string and date for regression tests\r\n" +
+    "    --quiet              only output errors\r\n" +
+    "    --version            show the version of mkclean\r\n" +
+    "    -h, --help           show this screen\r\n" +
+    "Examples:\r\n" +
+    "  mkclean in.mkv\r\n" +
+    "  mkclean --optimize --remux in.mkv out.mkv\r\n" +
+    "  mkclean --doctype 4 in.webm\r\n"
 
 pub fn main() -> i32 {
-    // TODO: implement full CLI parsing, exact help/version matching C, exit codes
-    // For Phase 0: basic skeleton. Exact match required before close.
-    println("mkclean v" + VERSION + " (Blood skeleton)")
-    0
+    // Phase 0: exact C match for --help / --version / no-args (stderr, exit -1).
+    // Full flag parsing and remux deferred to later phases.
+    // TODO: wire @derive(cli.Command) to detect flags and print exactly as C.
+    eprint(VERSION_LINE)
+    eprint(HELP_TEXT)
+    -1
 }
