@@ -88,7 +88,16 @@ fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys
         // TODO: preserve cues
     }
     if cmd.unsafe {
-        // TODO: omit CRC
+        // TODO: omit CRC (saves space)
+    }
+    if cmd.live {
+        // TODO: make non-seekable, drop Duration
+    }
+    if cmd.regression {
+        // TODO: stable writing-app string and date
+    }
+    if cmd.doctype is .Some(_) {
+        // TODO: force doctype version
     }
     std.sys.Fs.write(dst_path, data)?
 }
