@@ -1,5 +1,5 @@
 /// mkclean: clean and optimize Matroska files.
-/// Phase 2: optimize, cues, compression, and advanced flags.
+/// Phase 1: default-flag remux and --regression, matching C mkclean v0.10.0.
 namespace app
 
 /// CLI options matching the C mkclean tool.
@@ -52,6 +52,10 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes(HELP_TEXT)?
 }
 
+fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(VERSION_LINE)?
+}
+
 /// EBML head check via the ebml2 parser. Cite: CheckMatroskaHead ~560 in mkclean.c.
 fn has_ebml_head(data: [u8]) -> bool {
     ebml2.parse.buffer_starts_with_ebml_head(data)
@@ -62,152 +66,299 @@ fn default_dst(src: str) -> str {
     corec.path.mkclean_default_output_path(src)
 }
 
-/// Port of OptimizeCues. Cite: ~534 in mkclean.c.
-/// Steps from C: ReduceSize, optionally MATROSKA_LinkCueSegmentInfo, link Cue entries to Blocks, etc.
-fn optimize_cues(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("optimize_cues\r\n")?
+fn blank_cmd() -> Mkclean {
+    Mkclean {
+        remux: false, keep_cues: false, live: false, alt_3d: .None,
+        doctype: .None, timecodescale: .None, optimize: false, optimize_nv: false,
+        no_optimize: false, compalgo: .None, unsafe: false, regression: false,
+        read_buffer: .None, write_buffer: .None, quiet: false, version: false,
+        src: .None, dst: .None,
     }
-    // Full port requires libmatroska2 cue/cluster structures (deferred with #9/#10).
-    // Current: structure ready; transform is pass-through until EBML/Matroska ports land.
 }
 
-/// Stub for CleanTracks. Cite: ~977 in mkclean.c.
-fn clean_tracks(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("clean_tracks stub\r\n")?
-    }
-    // TODO: full port of CleanTracks
-}
-
-/// Stub for GenerateCueEntries. Cite: ~754 in mkclean.c.
-fn generate_cue_entries(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("generate_cue_entries stub\r\n")?
-    }
-    // TODO: full port
-}
-
-/// Stub for LinkClusters. Cite from outline.
-fn link_clusters(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("link_clusters stub\r\n")?
-    }
-    // TODO: full port
-}
-
-/// Stub for SettleClustersWithCues.
-fn settle_clusters_with_cues(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("settle_clusters_with_cues stub\r\n")?
-    }
-    // TODO: full port
-}
-
-/// Stub for ShrinkCommonHeader.
-fn shrink_common_header(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("shrink_common_header stub\r\n")?
-    }
-    // TODO: full port
-}
-
-/// Stub for BlockIsCompressed.
-fn block_is_compressed(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("block_is_compressed stub\r\n")?
-    }
-    // TODO: full port
-}
-
-/// Phase 2 remux with full flag structure.
-/// Full OptimizeCues (~534), GenerateCueEntries (~754), CleanTracks (~977), LinkClusters etc. remain incremental.
-fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let data = std.sys.Fs.read(src_path)?
-    if !has_ebml_head(data) {
-        std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
-        return
-    }
-
-    if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("Processing $src_path -> $dst_path\r\n")?
-    }
-
-    let do_optimize = (cmd.optimize || cmd.optimize_nv) && !cmd.no_optimize
-    if do_optimize {
-        if !cmd.quiet {
-            std.sys.Stdio.write_err_bytes("Applying optimizations\r\n")?
-        }
-        optimize_cues(data, cmd)?
-        generate_cue_entries(data, cmd)?
-        link_clusters(data, cmd)?
-        settle_clusters_with_cues(data, cmd)?
-        clean_tracks(data, cmd)?
-        shrink_common_header(data, cmd)?
-        block_is_compressed(data, cmd)?
-    }
-    if cmd.keep_cues {
-        if !cmd.quiet {
-            std.sys.Stdio.write_err_bytes("Keeping original cues\r\n")?
-        }
-        // TODO: preserve and move cues forward
-    }
-    if cmd.unsafe {
-        // TODO: omit CRC / recovery elements
-    }
-    if cmd.live {
-        // TODO: non-seekable, drop Duration
-    }
-    if cmd.regression {
-        // TODO: stable writing-app + date
-    }
-    if cmd.doctype is .Some(v) {
-        // TODO: force doctype 1-7; WebM disables optimize
-    }
-    if cmd.compalgo is .Some(a) {
-        // TODO: force comp algo (only 0 accepted)
-    }
+fn flags_of(cmd: Mkclean) -> app.pipeline.Phase1Flags {
+    let opt = cmd.optimize || cmd.optimize_nv
+    let alt = false
     if cmd.alt_3d is .Some(_) {
-        // TODO: alt-3d track (implies remux)
+        alt = true
     }
-    if cmd.timecodescale is .Some(_) {
-        // TODO: override TimestampScale
+    app.pipeline.Phase1Flags {
+        regression: cmd.regression,
+        quiet: cmd.quiet,
+        live: cmd.live,
+        unsafe: cmd.unsafe,
+        keep_cues: cmd.keep_cues,
+        remux_flag: cmd.remux || alt,
+        optimize: opt && !cmd.no_optimize,
+        unoptimize: cmd.no_optimize,
     }
-    if cmd.read_buffer is .Some(_) || cmd.write_buffer is .Some(_) {
-        // TODO: apply buffer sizes
-    }
-
-    std.sys.Fs.write(dst_path, data)?
 }
 
-fn run(cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn is_dash_opt(a: str) -> bool {
+    a.len() > 0 && a.byte(0) == 45u8
+}
+
+fn takes_value(a: str) -> bool {
+    a == "--doctype" || a == "--timecodescale" || a == "--compalgo" || a == "--alt-3d" || a == "--read-buffer" || a == "--write-buffer"
+}
+
+struct CliParsed {
+    show_version: bool,
+    show_help: bool,
+    /// Unknown option before the paths. C still tries to open that token.
+    unknown_open: Option<str>,
+    /// Option after a path, or an extra positional. Exit -2, do not remux.
+    rejected: Option<str>,
+    cmd: Mkclean,
+}
+
+/// Options precede paths. Cite mkclean.c wmain option loop.
+fn parse_cli(args: Vec<str>) -> CliParsed {
+    let cmd = blank_cmd()
+    let show_version = false
+    let show_help = false
+    let unknown_open: Option<str> = .None
+    let rejected: Option<str> = .None
+    let positional: u64 = 0
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if positional == 0 && is_dash_opt(a) {
+            if a == "--version" {
+                show_version = true
+                cmd.version = true
+            } else if a == "-h" || a == "--help" {
+                show_help = true
+            } else if a == "--quiet" || a == "-q" {
+                cmd.quiet = true
+            } else if a == "--regression" {
+                cmd.regression = true
+            } else if a == "--remux" {
+                cmd.remux = true
+            } else if a == "--keep-cues" {
+                cmd.keep_cues = true
+            } else if a == "--live" {
+                cmd.live = true
+            } else if a == "--optimize" {
+                cmd.optimize = true
+            } else if a == "--optimize_nv" {
+                cmd.optimize_nv = true
+            } else if a == "--no-optimize" {
+                cmd.no_optimize = true
+            } else if a == "--unsafe" {
+                cmd.unsafe = true
+            } else if takes_value(a) {
+                if i + 1 >= args.len() {
+                    rejected = .Some(a)
+                    break
+                }
+                i = i + 1
+                let v = args[i].clone()
+                if a == "--doctype" {
+                    cmd.doctype = .Some(v)
+                } else if a == "--timecodescale" {
+                    cmd.timecodescale = .Some(v)
+                } else if a == "--compalgo" {
+                    cmd.compalgo = .Some(v)
+                } else if a == "--alt-3d" {
+                    cmd.alt_3d = .Some(v)
+                    cmd.remux = true
+                } else if a == "--read-buffer" {
+                    cmd.read_buffer = .Some(v)
+                } else if a == "--write-buffer" {
+                    cmd.write_buffer = .Some(v)
+                }
+            } else if args.len() > 2 && i < args.len() - 2 {
+                unknown_open = .Some(a.clone())
+                cmd.src = .Some(a)
+                break
+            } else {
+                cmd.src = .Some(a)
+                positional = 1
+            }
+        } else if positional > 0 && is_dash_opt(a) {
+            rejected = .Some(a)
+            break
+        } else if positional == 0 {
+            cmd.src = .Some(a)
+            positional = 1
+        } else if positional == 1 {
+            cmd.dst = .Some(a)
+            positional = 2
+        } else {
+            rejected = .Some(a)
+            break
+        }
+        i = i + 1
+    }
+    CliParsed {
+        show_version: show_version,
+        show_help: show_help,
+        unknown_open: unknown_open,
+        rejected: rejected,
+        cmd: cmd,
+    }
+}
+
+fn unknown_parameter(name: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = "Unknown parameter '".clone()
+    msg.push(name)
+    msg.push("'\r\n")
+    std.sys.Stdio.write_err_bytes(msg)?
+}
+
+/// Phase 1 remux. Cite: CheckMatroskaHead, CleanTracks, WriteCluster, wmain.
+fn remux(src_path: str, dst_path: str, cmd: Mkclean) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    app.pipeline.run_remux(src_path, dst_path, flags_of(cmd))?
+}
+
+fn run(cmd: Mkclean) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if cmd.version {
-        print_usage()?
-        return
+        print_version()?
+        return -1
     }
     if cmd.src is .Some(src) {
         let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
-        remux(src, dst, cmd)?
-        return
+        return remux(src, dst, cmd)?
     }
     print_usage()?
+    -1
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() <= 1 {
+        print_usage()?
+        return 255
+    }
+    let parsed = parse_cli(args)
+    if parsed.show_version {
+        print_version()?
+        return 255
+    }
+    if parsed.show_help {
+        print_usage()?
+        return 255
+    }
+    if parsed.rejected is .Some(name) {
+        unknown_parameter(name)?
+        return 254
+    }
+    if parsed.unknown_open is .Some(name) {
+        unknown_parameter(name)?
+    }
+    if parsed.cmd.src is .None {
+        print_usage()?
+        return 255
+    }
+    let code = run(parsed.cmd)?
+    app.pipeline.fold_exit(code)
+}
+
+/// `std.os.args()` omits argv[0]. The parser starts at index 1, matching C.
+fn with_program_name(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("mkclean")
+    let i = 0
+    while i < args.len() {
+        out.push(args[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+test "runtime args keep --regression in front of the paths" {
+    let raw: Vec<str> = []
+    raw.push("--regression")
+    raw.push("in.mkv")
+    raw.push("out.mkv")
+    let parsed = parse_cli(with_program_name(raw))
+    assert parsed.cmd.regression
+    if parsed.cmd.src is .Some(src) {
+        assert src == "in.mkv"
+    } else {
+        assert false
+    }
+    if parsed.cmd.dst is .Some(dst) {
+        assert dst == "out.mkv"
+    } else {
+        assert false
+    }
 }
 
 /// Program entry.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     try {
-        let args = std.os.args()
-        if args.contains("-h") || args.contains("--help") || args.contains("--version") || args.len() <= 1 {
-            print_usage()?
-            return 255
-        }
-        let cmd = cli.parse<Mkclean>(args)?
-        run(cmd)?
-        0
+        dispatch(with_program_name(std.os.args()))?
     } catch {
         std.sys.IoError { .. } => 254,
-        u => cli.report(u),
     }
+}
+
+fn argv(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+fn argv3(a: str, b: str, c: str) -> Vec<str> {
+    let v = argv(a, b)
+    v.push(c.clone())
+    v
+}
+
+fn argv4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v = argv3(a, b, c)
+    v.push(d.clone())
+    v
+}
+
+fn push_all(mut b: std.bytes.Bytes, xs: Vec<u8>) {
+    let i = 0
+    while i < xs.len() {
+        b.push_byte(xs[i])
+        i = i + 1
+    }
+}
+
+/// Valid EBML head, DocType matroska, DocTypeReadVersion 2. Cite CheckMatroskaHead.
+fn matroska_head_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let xs: Vec<u8> = []
+    xs.push(0x1Au8)
+    xs.push(0x45u8)
+    xs.push(0xDFu8)
+    xs.push(0xA3u8)
+    xs.push(0x93u8)
+    xs.push(0x42u8)
+    xs.push(0x82u8)
+    xs.push(0x88u8)
+    xs.push(0x6Du8)
+    xs.push(0x61u8)
+    xs.push(0x74u8)
+    xs.push(0x72u8)
+    xs.push(0x6Fu8)
+    xs.push(0x73u8)
+    xs.push(0x6Bu8)
+    xs.push(0x61u8)
+    xs.push(0x42u8)
+    xs.push(0x87u8)
+    xs.push(0x81u8)
+    xs.push(0x02u8)
+    xs.push(0x42u8)
+    xs.push(0x85u8)
+    xs.push(0x81u8)
+    xs.push(0x02u8)
+    push_all(mut b, xs)
+    b.into_vec()
+}
+
+fn quiet_cmd(src: str, dst: str) -> Mkclean {
+    let cmd = blank_cmd()
+    cmd.quiet = true
+    cmd.src = .Some(src.clone())
+    cmd.dst = .Some(dst.clone())
+    cmd
 }
 
 test "default dst keeps the source directory" {
@@ -224,23 +375,202 @@ test "help exits and prints version" {
     }
 }
 
-test "remux with optimize flag structure" {
+test "version flag prints only the version line" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-        let data = std.bytes.Bytes.new()
-        data.push_byte(0x1Au8)
-        data.push_byte(0x45u8)
-        data.push_byte(0xDFu8)
-        data.push_byte(0xA3u8)
-        data.push_byte(0x80u8)
-        std.sys.Fs.write("in.mkv", data.into_vec())?
-        let cmd = Mkclean {
-            remux: false, keep_cues: true, live: false, alt_3d: .None,
-            doctype: .None, timecodescale: .None, optimize: true, optimize_nv: false,
-            no_optimize: false, compalgo: .None, unsafe: false, regression: false,
-            read_buffer: .None, write_buffer: .None, quiet: true, version: false,
-            src: .Some("in.mkv"), dst: .Some("out.mkv"),
-        }
-        remux("in.mkv", "out.mkv", cmd)?
-        assert std.sys.Fs.exists("out.mkv")?
+        let code = dispatch(argv("mkclean", "--version"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("mkclean v0.10.0")
+        assert !out.contains("Usage:")
+    }
+}
+
+test "no args prints usage" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let only: Vec<str> = []
+        only.push("mkclean")
+        let code = dispatch(only)?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("Usage: mkclean")
+    }
+}
+
+test "unknown option names the parameter and tries to open it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv4("mkclean", "--bogus", "in.mkv", "out.mkv"))?
+        assert code == 254
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("Unknown parameter '--bogus'")
+        assert out.contains("Could not open file \"--bogus\" for reading")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+test "option after a path is rejected" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        std.sys.Fs.write("in.mkv", raw)?
+        let code = dispatch(argv3("mkclean", "in.mkv", "--regression"))?
+        assert code == 254
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("Unknown parameter '--regression'")
+        let left = std.sys.Fs.exists("in.mkv")?
+        assert left
+    }
+}
+
+test "missing input exits -2 and creates no output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = remux("missing.mkv", "out.mkv", quiet_cmd("missing.mkv", "out.mkv"))?
+        assert code == -2
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("Could not open file \"missing.mkv\" for reading")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+test "bytes without an ebml head exit -4 and delete the output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x68u8)
+        raw.push(0x65u8)
+        raw.push(0x6Cu8)
+        raw.push(0x6Cu8)
+        raw.push(0x6Fu8)
+        std.sys.Fs.write("in.mkv", raw.clone())?
+        assert !has_ebml_head(raw)
+        let code = remux("in.mkv", "out.mkv", quiet_cmd("in.mkv", "out.mkv"))?
+        assert code == -4
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("EBML head not found! Are you sure it's a matroska/webm file?")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+        assert !out.contains("stub")
+        assert !out.contains("Processing ")
+    }
+}
+
+test "ebml head without a segment exits -5 and deletes the output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        raw.push(0x45u8)
+        raw.push(0xDFu8)
+        raw.push(0xA3u8)
+        raw.push(0x80u8)
+        std.sys.Fs.write("in.mkv", raw)?
+        let code = remux("in.mkv", "out.mkv", quiet_cmd("in.mkv", "out.mkv"))?
+        assert code == -5
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+test "segment without info exits -6" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let b = std.bytes.Bytes.new()
+        push_all(mut b, matroska_head_bytes())
+        let seg: Vec<u8> = []
+        seg.push(0x18u8)
+        seg.push(0x53u8)
+        seg.push(0x80u8)
+        seg.push(0x67u8)
+        seg.push(0x80u8)
+        push_all(mut b, seg)
+        std.sys.Fs.write("in.mkv", b.into_vec())?
+        let code = remux("in.mkv", "out.mkv", quiet_cmd("in.mkv", "out.mkv"))?
+        assert code == -6
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("The source Segment has no Segment Info section")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+test "clusters without tracks exit -7" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let b = std.bytes.Bytes.new()
+        push_all(mut b, matroska_head_bytes())
+        let body: Vec<u8> = []
+        body.push(0x18u8)
+        body.push(0x53u8)
+        body.push(0x80u8)
+        body.push(0x67u8)
+        body.push(0x93u8)
+        body.push(0x15u8)
+        body.push(0x49u8)
+        body.push(0xA9u8)
+        body.push(0x66u8)
+        body.push(0x80u8)
+        body.push(0x1Fu8)
+        body.push(0x43u8)
+        body.push(0xB6u8)
+        body.push(0x75u8)
+        body.push(0x89u8)
+        body.push(0xE7u8)
+        body.push(0x81u8)
+        body.push(0x00u8)
+        body.push(0xA3u8)
+        body.push(0x84u8)
+        body.push(0x81u8)
+        body.push(0x00u8)
+        body.push(0x00u8)
+        body.push(0x80u8)
+        push_all(mut b, body)
+        let file = b.into_vec()
+        let seg_len = 4 + 1 + 5 + 14
+        let marked = file.clone()
+        std.sys.Fs.write("in.mkv", file)?
+        let code = remux("in.mkv", "out.mkv", quiet_cmd("in.mkv", "out.mkv"))?
+        assert code == -7
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("The source Segment has no Track Info section")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+        assert marked.len() > seg_len
+    }
+}
+
+test "same path refusal preserves the source bytes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        raw.push(0x45u8)
+        raw.push(0xDFu8)
+        raw.push(0xA3u8)
+        raw.push(0x81u8)
+        std.sys.Fs.write("in.mkv", raw.clone())?
+        let code = remux("in.mkv", "in.mkv", quiet_cmd("in.mkv", "in.mkv"))?
+        assert code < 0
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("same file")
+        let kept = std.sys.Fs.read("in.mkv")?
+        assert kept.len() == raw.len()
+        assert kept[0] == 0x1Au8
+        assert kept[4] == 0x81u8
+    }
+}
+
+test "default output name is removed when the head is invalid" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        raw.push(0x45u8)
+        raw.push(0xDFu8)
+        raw.push(0xA3u8)
+        raw.push(0x80u8)
+        std.sys.Fs.write("clip.mkv", raw)?
+        let cmd = blank_cmd()
+        cmd.quiet = true
+        cmd.src = .Some("clip.mkv")
+        let code = run(cmd)?
+        assert code == -5
+        let left = std.sys.Fs.exists("clean.clip.mkv")?
+        assert !left
+        assert default_dst("clip.mkv") == "clean.clip.mkv"
     }
 }
