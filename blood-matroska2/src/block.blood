@@ -1,0 +1,1123 @@
+/// Block and SimpleBlock parsing, lacing, and frame access.
+/// Cite: ReadBlockData, MATROSKA_Block* in libmatroska2/matroskamain.c.
+/// Vorbis frame durations stay deferred (#47). Refs #46.
+namespace matroska2.block
+
+/// INT64_MAX. C `INVALID_TIMESTAMP_T` in matroska.h.
+pub const INVALID_TIMESTAMP: i64 = 9223372036854775807
+
+pub const LACING_NONE: u8 = 0
+pub const LACING_XIPH: u8 = 1
+pub const LACING_FIXED: u8 = 2
+pub const LACING_EBML: u8 = 3
+pub const LACING_AUTO: u8 = 4
+
+/// C `SCOPE_PARTIAL_DATA` is 0 (`SCOPE_ALL_DATA` is 1). Parsing keeps frame
+/// payloads in the source buffer until `block_read_data`.
+pub const SCOPE_PARTIAL_DATA: u8 = 0
+
+pub enum BlockError {
+    Truncated,
+    Invalid,
+    BadLace,
+    NotLoaded,
+    Deferred,
+}
+
+/// One frame inside a block. `timestamp` and `duration` are nanoseconds.
+/// `INVALID_TIMESTAMP` means the value is not known. Cite: matroska_frame.
+pub struct Frame {
+    size: u64,
+    timestamp: i64,
+    duration: i64,
+    has_data: bool,
+    data: Vec<u8>,
+}
+
+/// Parsed Block (0xA1) or SimpleBlock (0xA3).
+/// Frame bytes stay unread until `block_read_data` (SCOPE_PARTIAL_DATA).
+/// The block does not own the source file. Offsets refer to that buffer.
+pub struct Block {
+    is_simple: bool,
+    track_number: u64,
+    local_timestamp: i64,
+    local_timestamp_used: bool,
+    global_timestamp: i64,
+    is_keyframe: bool,
+    is_discardable: bool,
+    invisible: bool,
+    lacing: u8,
+    in_group: bool,
+    has_reference: bool,
+    read_linked: bool,
+    write_linked: bool,
+    time_unit: i64,
+    write_time_unit: i64,
+    frame_sizes: Vec<i64>,
+    disk_sizes: Vec<i64>,
+    durations: Vec<i64>,
+    data: Vec<u8>,
+    data_set: bool,
+    first_frame_offset: u64,
+    header_strip: Vec<u8>,
+}
+
+pub fn new_block(is_simple: bool) -> Block {
+    let sizes: Vec<i64> = []
+    let disk: Vec<i64> = []
+    let durations: Vec<i64> = []
+    let data: Vec<u8> = []
+    let strip: Vec<u8> = []
+    Block {
+        is_simple: is_simple,
+        track_number: 0,
+        local_timestamp: 0,
+        local_timestamp_used: false,
+        global_timestamp: INVALID_TIMESTAMP,
+        is_keyframe: false,
+        is_discardable: false,
+        invisible: false,
+        lacing: LACING_NONE,
+        in_group: false,
+        has_reference: false,
+        read_linked: false,
+        write_linked: false,
+        time_unit: 1000000,
+        write_time_unit: 1000000,
+        frame_sizes: sizes,
+        disk_sizes: disk,
+        durations: durations,
+        data: data,
+        data_set: false,
+        first_frame_offset: 0,
+        header_strip: strip,
+    }
+}
+
+/// C Scale64: truncating integer division. A zero denominator yields 0.
+pub fn scale64(v: i64, num: i64, den: i64) -> i64 {
+    if den == 0 {
+        return 0
+    }
+    let prod = v * num
+    if prod < 0 && den > 0 {
+        let neg = 0 - prod
+        let q = neg / den
+        0 - q
+    } else if prod > 0 && den < 0 {
+        let neg_den = 0 - den
+        let q = prod / neg_den
+        0 - q
+    } else if prod < 0 && den < 0 {
+        let a = 0 - prod
+        let b = 0 - den
+        a / b
+    } else {
+        prod / den
+    }
+}
+
+fn byte_of(file: [u8], index: u64) -> u8 fails { BlockError } {
+    if index >= file.len() {
+        fail BlockError.Truncated
+    }
+    file[index]
+}
+
+fn push_u8(mut out: Vec<u8>, v: u8) {
+    out.push(v)
+}
+
+fn read_i16be(file: [u8], index: u64) -> i64 fails { BlockError } {
+    let hi = byte_of(file, index)?.to_u64()
+    let lo = byte_of(file, index + 1)?.to_u64()
+    let raw = hi * 256 + lo
+    if raw >= 32768 {
+        raw.to_i64() - 65536
+    } else {
+        raw.to_i64()
+    }
+}
+
+fn push_i16be(mut out: Vec<u8>, v: i64) {
+    let raw = if v < 0 { v + 65536 } else { v }
+    let u = raw.to_u64()
+    out.push((u / 256).to_u8())
+    out.push((u % 256).to_u8())
+}
+
+fn signed_width(delta: i64) -> u8 {
+    if delta > (0 - 64) && delta < 64 {
+        1u8
+    } else if delta > (0 - 8192) && delta < 8192 {
+        2u8
+    } else if delta > (0 - 1048576) && delta < 1048576 {
+        3u8
+    } else if delta > (0 - 134217728) && delta < 134217728 {
+        4u8
+    } else {
+        5u8
+    }
+}
+
+fn read_unsigned_at(file: [u8], pos: u64) -> (u64, u8) fails { BlockError } {
+    if pos >= file.len() {
+        fail BlockError.Truncated
+    }
+    if ebml2.vint.read_coded_size_opt(file, pos) is .None {
+        fail BlockError.BadLace
+    }
+    let coded = match ebml2.vint.read_coded_size_opt(file, pos) {
+        .Some(c) => c,
+        .None => fail BlockError.BadLace,
+    }
+    (coded.value, coded.width)
+}
+
+fn read_signed_at(file: [u8], pos: u64) -> (i64, u8) fails { BlockError } {
+    let (value, width) = read_unsigned_at(file, pos)?
+    let v = value.to_i64()
+    let biased = v
+    if width == 1u8 {
+        biased = v - 63
+    } else if width == 2u8 {
+        biased = v - 8191
+    } else if width == 3u8 {
+        biased = v - 1048575
+    } else if width == 4u8 {
+        biased = v - 134217727
+    }
+    (biased, width)
+}
+
+fn write_unsigned(size: u64) -> Vec<u8> fails { BlockError } {
+    let width = ebml2.vint.coded_size_length(size.to_i64(), 0u8, true)
+    try {
+        ebml2.vint.write_coded_value_length(size, width, true)?
+    } catch {
+        ebml2.vint.VintError.Truncated => fail BlockError.Invalid,
+        ebml2.vint.VintError.Invalid => fail BlockError.Invalid,
+    }
+}
+
+fn write_signed(delta: i64) -> Vec<u8> fails { BlockError } {
+    let width = signed_width(delta)
+    try {
+        ebml2.vint.write_coded_value_length_signed(delta, width)?
+    } catch {
+        ebml2.vint.VintError.Truncated => fail BlockError.Invalid,
+        ebml2.vint.VintError.Invalid => fail BlockError.Invalid,
+    }
+}
+
+fn copy_range(file: [u8], start: u64, n: u64) -> Vec<u8> fails { BlockError } {
+    if start + n > file.len() {
+        fail BlockError.Truncated
+    }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        out.push(file[start + i])
+        i = i + 1
+    }
+    out
+}
+
+fn append_range(mut dst: Vec<u8>, src: [u8], start: u64, n: u64) fails { BlockError } {
+    if start + n > src.len() {
+        fail BlockError.Truncated
+    }
+    let i = 0u64
+    while i < n {
+        dst.push(src[start + i])
+        i = i + 1
+    }
+}
+
+fn sum_sizes(sizes: Vec<i64>) -> i64 {
+    let n = 0i64
+    let i = 0
+    while i < sizes.len() {
+        n = n + sizes[i]
+        i = i + 1
+    }
+    n
+}
+
+/// Parse a block payload at `offset` for `size` bytes. Frame payloads are not copied.
+/// Cite: ReadBlockData with SCOPE_PARTIAL_DATA. Track numbers wider than 2 bytes
+/// are rejected, matching the C reader.
+pub fn parse_block_at(file: [u8], offset: u64, size: u64, is_simple: bool) -> Block fails { BlockError } {
+    if offset + size > file.len() {
+        fail BlockError.Truncated
+    }
+    if size < 4 {
+        fail BlockError.Truncated
+    }
+    let mut_block = new_block(is_simple)
+    let pos = 0u64
+    let b0 = byte_of(file, offset + pos)?
+    pos = 1
+    let head = 4u64
+    if (b0 & 0x80u8) != 0u8 {
+        mut_block.track_number = (b0 & 0x7Fu8).to_u64()
+    } else {
+        if (b0 & 0x40u8) == 0u8 {
+            fail BlockError.Invalid
+        }
+        if size < 5 {
+            fail BlockError.Truncated
+        }
+        let b1 = byte_of(file, offset + pos)?
+        pos = 2
+        mut_block.track_number = ((b0 & 0x3Fu8).to_u64() * 256) + b1.to_u64()
+        head = 5
+    }
+    mut_block.local_timestamp = read_i16be(file, offset + pos)?
+    mut_block.local_timestamp_used = true
+    pos = pos + 2
+    let flags = byte_of(file, offset + pos)?
+    pos = pos + 1
+    if is_simple {
+        mut_block.is_keyframe = (flags & 0x80u8) != 0u8
+        mut_block.is_discardable = (flags & 0x01u8) != 0u8
+    }
+    mut_block.invisible = (flags & 0x08u8) != 0u8
+    mut_block.lacing = (flags & 0x06u8) >> 1
+    mut_block.first_frame_offset = offset + head
+    if mut_block.lacing == LACING_NONE {
+        let frame = size.to_i64() - head.to_i64()
+        if frame < 0 {
+            fail BlockError.Truncated
+        }
+        mut_block.frame_sizes.push(frame)
+        mut_block.disk_sizes.push(frame)
+        return mut_block
+    }
+    if pos >= size {
+        fail BlockError.Truncated
+    }
+    let frame_num = byte_of(file, offset + pos)?.to_u64()
+    pos = pos + 1
+    mut_block.first_frame_offset = offset + pos
+    let count = frame_num + 1
+    let remaining = size.to_i64() - pos.to_i64()
+    if remaining < 0 {
+        fail BlockError.Truncated
+    }
+    let budget = size.to_i64() - pos.to_i64()
+    if mut_block.lacing == LACING_XIPH {
+        let index = 0u64
+        while index < frame_num {
+            let frame_size = 0i64
+            let more = true
+            while more {
+                if pos >= size {
+                    fail BlockError.Truncated
+                }
+                let b = byte_of(file, offset + pos)?
+                pos = pos + 1
+                budget = budget - 1
+                frame_size = frame_size + b.to_i64()
+                if b != 0xFFu8 {
+                    more = false
+                }
+            }
+            budget = budget - frame_size
+            if budget < 0 {
+                fail BlockError.BadLace
+            }
+            mut_block.frame_sizes.push(frame_size)
+            index = index + 1
+        }
+        mut_block.frame_sizes.push(budget)
+        mut_block.first_frame_offset = offset + pos
+    } else if mut_block.lacing == LACING_FIXED {
+        if remaining % count.to_i64() != 0 {
+            fail BlockError.BadLace
+        }
+        let each = remaining / count.to_i64()
+        let index = 0u64
+        while index < count {
+            mut_block.frame_sizes.push(each)
+            index = index + 1
+        }
+    } else if mut_block.lacing == LACING_EBML {
+        if frame_num == 0 {
+            mut_block.frame_sizes.push(budget)
+        } else {
+            let (first, width) = read_unsigned_at(file, offset + pos)?
+            pos = pos + width.to_u64()
+            let frame_size = first.to_i64()
+            if frame_size < 0 {
+                fail BlockError.BadLace
+            }
+            budget = budget - width.to_i64() - frame_size
+            if budget < 0 {
+                fail BlockError.BadLace
+            }
+            mut_block.frame_sizes.push(frame_size)
+            let index = 1u64
+            while index < frame_num {
+                let (delta, dw) = read_signed_at(file, offset + pos)?
+                pos = pos + dw.to_u64()
+                frame_size = frame_size + delta
+                if frame_size < 0 {
+                    fail BlockError.BadLace
+                }
+                budget = budget - dw.to_i64() - frame_size
+                if budget < 0 {
+                    fail BlockError.BadLace
+                }
+                mut_block.frame_sizes.push(frame_size)
+                index = index + 1
+            }
+            mut_block.frame_sizes.push(budget)
+            mut_block.first_frame_offset = offset + pos
+        }
+    } else {
+        fail BlockError.BadLace
+    }
+    let i = 0
+    while i < mut_block.frame_sizes.len() {
+        mut_block.disk_sizes.push(mut_block.frame_sizes[i])
+        i = i + 1
+    }
+    mut_block
+}
+
+pub fn parse_block(payload: [u8], is_simple: bool) -> Block fails { BlockError } {
+    parse_block_at(payload, 0, payload.len(), is_simple)?
+}
+
+pub fn block_track_num(block: Block) -> u64 {
+    block.track_number
+}
+
+/// SimpleBlock uses the keyframe flag. A Block inside a BlockGroup with no
+/// ReferenceBlock is a keyframe. Cite: MATROSKA_BlockKeyframe.
+pub fn block_keyframe(block: Block) -> bool {
+    if block.is_keyframe {
+        return true
+    }
+    if block.is_simple {
+        return false
+    }
+    if !block.in_group {
+        return false
+    }
+    !block.has_reference
+}
+
+/// The stored flag only. Cite: MATROSKA_BlockIsKeyframe.
+pub fn block_is_keyframe(block: Block) -> bool {
+    block.is_keyframe
+}
+
+pub fn block_discardable(block: Block) -> bool {
+    if !block.is_simple {
+        return false
+    }
+    block.is_discardable
+}
+
+pub fn block_set_keyframe(mut block: Block, set: bool) {
+    block.is_keyframe = set
+}
+
+pub fn block_set_discardable(mut block: Block, set: bool) {
+    if block.is_simple {
+        block.is_discardable = set
+    }
+}
+
+pub fn block_laced(block: Block) -> bool {
+    if !block.local_timestamp_used {
+        return false
+    }
+    block.lacing != LACING_NONE
+}
+
+pub fn block_set_lacing(mut block: Block, lacing: u8) {
+    block.lacing = lacing
+}
+
+pub fn block_set_group(mut block: Block, has_reference: bool) {
+    block.in_group = true
+    block.has_reference = has_reference
+}
+
+pub fn block_set_invisible(mut block: Block, set: bool) {
+    block.invisible = set
+}
+
+pub fn block_set_track(mut block: Block, track: u64) {
+    block.track_number = track
+}
+
+/// Cite: MATROSKA_BlockSetTimestamp. Does not cache the absolute timestamp.
+pub fn block_set_timestamp(mut block: Block, timestamp: i64, cluster_timestamp: i64, time_unit: i64) -> bool {
+    if timestamp == INVALID_TIMESTAMP {
+        return false
+    }
+    let internal = scale64(timestamp - cluster_timestamp, 1, time_unit)
+    if internal > 32767 || internal < (0 - 32768) {
+        return false
+    }
+    block.local_timestamp = internal
+    block.local_timestamp_used = true
+    true
+}
+
+/// Cite: MATROSKA_BlockTimestamp. Needs a linked read track. Caches the absolute time.
+pub fn block_timestamp(mut block: Block, cluster_timestamp: i64) -> i64 {
+    if block.global_timestamp != INVALID_TIMESTAMP {
+        return block.global_timestamp
+    }
+    if !block.read_linked || !block.local_timestamp_used {
+        return INVALID_TIMESTAMP
+    }
+    let abs = cluster_timestamp + block.local_timestamp * block.time_unit
+    block.global_timestamp = abs
+    let unit = if block.write_linked { block.write_time_unit } else { block.time_unit }
+    let _ok = block_set_timestamp(mut block, abs, cluster_timestamp, unit)
+    abs
+}
+
+pub fn link_block_read_segment_info(mut block: Block, seg_scale: i64, track_scale: i64, use_for_write: bool) {
+    block.read_linked = true
+    block.time_unit = seg_scale * track_scale
+    if use_for_write {
+        block.write_linked = true
+        block.write_time_unit = block.time_unit
+    }
+}
+
+pub fn link_block_write_segment_info(mut block: Block, seg_scale: i64, track_scale: i64) {
+    block.write_linked = true
+    block.write_time_unit = seg_scale * track_scale
+}
+
+pub fn block_get_frame_count(block: Block) -> u64 {
+    block.frame_sizes.len()
+}
+
+pub fn block_get_length(block: Block, frame_num: u64) -> u64 {
+    if frame_num >= block.frame_sizes.len() {
+        return 0
+    }
+    let n = block.frame_sizes[frame_num]
+    if n < 0 {
+        return 0
+    }
+    n.to_u64()
+}
+
+pub fn block_get_frame_duration(block: Block, frame_num: u64) -> i64 {
+    if frame_num >= block.durations.len() {
+        return INVALID_TIMESTAMP
+    }
+    block.durations[frame_num]
+}
+
+pub fn block_get_frame_start(block: Block, frame_num: u64) -> i64 {
+    if frame_num >= block.durations.len() {
+        return INVALID_TIMESTAMP
+    }
+    let start = block.global_timestamp
+    if start == INVALID_TIMESTAMP {
+        return INVALID_TIMESTAMP
+    }
+    let i = 0u64
+    while i < frame_num {
+        if block.durations[i] == INVALID_TIMESTAMP {
+            return INVALID_TIMESTAMP
+        }
+        start = start + block.durations[i]
+        i = i + 1
+    }
+    start
+}
+
+pub fn block_get_frame_end(block: Block, frame_num: u64) -> i64 {
+    let start = block_get_frame_start(block.clone(), frame_num)
+    if start == INVALID_TIMESTAMP {
+        return INVALID_TIMESTAMP
+    }
+    let dur = block_get_frame_duration(block, frame_num)
+    if dur == INVALID_TIMESTAMP {
+        return INVALID_TIMESTAMP
+    }
+    start + dur
+}
+
+fn frame_data_offset(block: Block, frame_num: u64) -> u64 {
+    let off = 0u64
+    let i = 0u64
+    while i < frame_num {
+        let n = block.frame_sizes[i]
+        if n > 0 {
+            off = off + n.to_u64()
+        }
+        i = i + 1
+    }
+    off
+}
+
+/// Cite: MATROSKA_BlockGetFrame. `with_data` requires `block_read_data` or append.
+pub fn block_get_frame(block: Block, frame_num: u64, with_data: bool) -> Frame fails { BlockError } {
+    if with_data && !block.data_set {
+        fail BlockError.NotLoaded
+    }
+    if frame_num >= block.frame_sizes.len() {
+        fail BlockError.Invalid
+    }
+    let size = block_get_length(block.clone(), frame_num)
+    let timestamp = block.global_timestamp
+    let i = 0u64
+    let ts = timestamp
+    while i < frame_num {
+        if ts != INVALID_TIMESTAMP {
+            if i < block.durations.len() && block.durations[i] != INVALID_TIMESTAMP {
+                ts = ts + block.durations[i]
+            } else {
+                ts = INVALID_TIMESTAMP
+            }
+        }
+        i = i + 1
+    }
+    let duration = block_get_frame_duration(block.clone(), frame_num)
+    let bytes: Vec<u8> = []
+    if with_data {
+        let at = frame_data_offset(block.clone(), frame_num)
+        append_range(mut bytes, block.data, at, size)?
+    }
+    Frame {
+        size: size,
+        timestamp: ts,
+        duration: duration,
+        has_data: with_data,
+        data: bytes,
+    }
+}
+
+/// Copy frame bytes from the source buffer. Cite: MATROSKA_BlockReadData without codecs.
+/// Header stripping prepends `header_strip` and reads the on-disk sizes.
+pub fn block_read_data(mut block: Block, file: [u8]) -> bool fails { BlockError } {
+    if block.data_set {
+        return true
+    }
+    let out: Vec<u8> = []
+    let i = 0
+    let cursor = block.first_frame_offset
+    let strip_n = block.header_strip.len()
+    while i < block.disk_sizes.len() {
+        let n = block.disk_sizes[i]
+        if n < 0 {
+            fail BlockError.Invalid
+        }
+        if strip_n > 0 {
+            append_range(mut out, block.header_strip, 0, strip_n)?
+        }
+        append_range(mut out, file, cursor, n.to_u64())?
+        cursor = cursor + n.to_u64()
+        i = i + 1
+    }
+    block.data = out
+    block.data_set = true
+    true
+}
+
+/// Cite: MATROSKA_BlockReleaseData. A partial block whose absolute timestamp
+/// is still unknown keeps its bytes unless `including_not_read` is set.
+pub fn block_release_data(mut block: Block, including_not_read: bool) {
+    if !including_not_read && block.global_timestamp == INVALID_TIMESTAMP {
+        return
+    }
+    let empty: Vec<u8> = []
+    block.data = empty
+    block.data_set = false
+}
+
+pub fn block_frame_file_offset(block: Block, frame_num: u64) -> u64 fails { BlockError } {
+    if frame_num >= block.disk_sizes.len() {
+        fail BlockError.Invalid
+    }
+    let off = block.first_frame_offset
+    let i = 0u64
+    while i < frame_num {
+        let n = block.disk_sizes[i]
+        if n > 0 {
+            off = off + n.to_u64()
+        }
+        i = i + 1
+    }
+    off
+}
+
+/// Cite: MATROSKA_BlockAppendFrame. The first dated frame sets the relative timestamp.
+/// Lacing becomes LACING_AUTO until render.
+pub fn block_append_frame(mut block: Block, bytes: [u8], timestamp: i64, duration: i64, cluster_timestamp: i64, time_unit: i64) {
+    if !block.data_set && timestamp != INVALID_TIMESTAMP {
+        let _ok = block_set_timestamp(mut block, timestamp, cluster_timestamp, time_unit)
+    }
+    let i = 0u64
+    while i < bytes.len() {
+        block.data.push(bytes[i])
+        i = i + 1
+    }
+    block.durations.push(duration)
+    block.frame_sizes.push(bytes.len().to_i64())
+    block.disk_sizes.push(bytes.len().to_i64())
+    block.data_set = true
+    block.lacing = LACING_AUTO
+}
+
+fn best_lacing(block: Block) -> u8 {
+    let n = block.frame_sizes.len()
+    if n <= 1 {
+        return LACING_NONE
+    }
+    let same = true
+    let i = 1u64
+    while i < n {
+        if block.frame_sizes[i] != block.frame_sizes[0] {
+            same = false
+        }
+        i = i + 1
+    }
+    if same {
+        return LACING_FIXED
+    }
+    let xiph = 0i64
+    i = 0u64
+    while i + 1u64 < n {
+        let left = block.frame_sizes[i]
+        while left >= 255 {
+            xiph = xiph + 1
+            left = left - 255
+        }
+        xiph = xiph + 1
+        i = i + 1
+    }
+    let ebml = ebml2.vint.coded_size_length(block.frame_sizes[0], 0u8, true).to_i64()
+    let prev = block.frame_sizes[0]
+    i = 1u64
+    while i + 1u64 < n {
+        let delta = block.frame_sizes[i] - prev
+        ebml = ebml + signed_width(delta).to_i64()
+        prev = block.frame_sizes[i]
+        i = i + 1
+    }
+    if xiph < ebml {
+        LACING_XIPH
+    } else {
+        LACING_EBML
+    }
+}
+
+fn push_track(mut out: Vec<u8>, track: u64) -> bool {
+    if track < 0x80 {
+        out.push(0x80u8 | track.to_u8())
+        true
+    } else if track < 0x4000 {
+        out.push(0x40u8 | (track / 256).to_u8())
+        out.push((track % 256).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+/// Encode the block body (no element id or size). Cite: RenderBlockData.
+pub fn render_block(mut block: Block) -> Vec<u8> fails { BlockError } {
+    if !block.local_timestamp_used || !block.data_set {
+        fail BlockError.NotLoaded
+    }
+    if block.lacing == LACING_AUTO {
+        block.lacing = best_lacing(block.clone())
+    }
+    if sum_sizes(block.frame_sizes.clone()) != block.data.len().to_i64() {
+        fail BlockError.Invalid
+    }
+    let out: Vec<u8> = []
+    if !push_track(mut out, block.track_number) {
+        fail BlockError.Invalid
+    }
+    push_i16be(mut out, block.local_timestamp)
+    let flags = (block.lacing & 0x03u8) << 1
+    if block.invisible {
+        flags = flags | 0x08u8
+    }
+    if block.is_simple {
+        if block.is_keyframe {
+            flags = flags | 0x80u8
+        }
+        if block.is_discardable {
+            flags = flags | 0x01u8
+        }
+    }
+    out.push(flags)
+    if block.lacing != LACING_NONE {
+        let n = block.frame_sizes.len()
+        if n == 0u64 || n > 256u64 {
+            fail BlockError.Invalid
+        }
+        out.push((n - 1u64).to_u8())
+        if block.lacing == LACING_EBML && n > 1u64 {
+            let lace = write_unsigned(block.frame_sizes[0].to_u64())?
+            append_range(mut out, lace, 0, lace.len())?
+            let prev = block.frame_sizes[0]
+            let i = 1u64
+            while i + 1u64 < n {
+                let delta = block.frame_sizes[i] - prev
+                let coded = write_signed(delta)?
+                append_range(mut out, coded, 0, coded.len())?
+                prev = block.frame_sizes[i]
+                i = i + 1
+            }
+        } else if block.lacing == LACING_XIPH {
+            let i = 0u64
+            while i + 1u64 < n {
+                let left = block.frame_sizes[i]
+                while left >= 255 {
+                    out.push(0xFFu8)
+                    left = left - 255
+                }
+                out.push(left.to_u8())
+                i = i + 1
+            }
+        }
+    }
+    append_range(mut out, block.data, 0, block.data.len())?
+    out
+}
+
+/// Header-strip sizes grow by the prefix length. Data must not already be loaded.
+/// Cite: CheckCompression for MATROSKA_TRACK_ENCODING_COMP_HEADERSTRIP.
+pub fn block_apply_header_strip(mut block: Block, prefix: [u8]) -> bool {
+    if block.data_set {
+        return false
+    }
+    if prefix.len() == 0 {
+        return true
+    }
+    let i = 0
+    while i < prefix.len() {
+        block.header_strip.push(prefix[i])
+        i = i + 1
+    }
+    i = 0
+    while i < block.frame_sizes.len() {
+        block.frame_sizes[i] = block.frame_sizes[i] + prefix.len().to_i64()
+        i = i + 1
+    }
+    true
+}
+
+/// Deferred. Cite: MATROSKA_BlockProcessFrameDurations. Tracked in #47.
+pub fn block_process_frame_durations(block: Block) -> bool fails { BlockError } {
+    let _unused = block.track_number
+    fail BlockError.Deferred
+}
+
+fn fill_bytes(n: u64, b: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        v.push(b)
+        i = i + 1
+    }
+    v
+}
+
+fn parse_error(payload: [u8], is_simple: bool) -> u8 {
+    try {
+        let _b = parse_block(payload, is_simple)?
+        0u8
+    } catch {
+        BlockError.Truncated => 1u8,
+        BlockError.Invalid => 2u8,
+        BlockError.BadLace => 3u8,
+        BlockError.NotLoaded => 4u8,
+        BlockError.Deferred => 5u8,
+    }
+}
+
+test "simple block flags, track, and a one-byte frame" {
+    let raw: Vec<u8> = []
+    raw.push(0x81u8)
+    raw.push(0x00u8)
+    raw.push(0x00u8)
+    raw.push(0x89u8)
+    raw.push(0x11u8)
+    let block = parse_block(raw.clone(), true)?
+    assert block_track_num(block.clone()) == 1
+    assert block.local_timestamp == 0
+    assert block_keyframe(block.clone())
+    assert block_is_keyframe(block.clone())
+    assert block_discardable(block.clone())
+    assert block.invisible
+    assert block.lacing == LACING_NONE
+    assert !block_laced(block.clone())
+    assert block_get_frame_count(block.clone()) == 1
+    assert block_get_length(block.clone(), 0) == 1
+    assert !block.data_set
+    assert block.first_frame_offset == 4
+    let loaded = block_read_data(mut block, raw)?
+    assert loaded
+    assert block.data_set
+    let frame = block_get_frame(block.clone(), 0, true)?
+    assert frame.size == 1
+    assert frame.data.len() == 1
+    assert frame.data[0] == 0x11u8
+    block_release_data(mut block, false)
+    assert block.data_set
+    block_release_data(mut block, true)
+    assert !block.data_set
+    assert block_get_frame_count(block.clone()) == 1
+}
+
+test "block element ignores the simple-block keyframe bit unless the group has no reference" {
+    let raw: Vec<u8> = []
+    raw.push(0x82u8)
+    raw.push(0xFFu8)
+    raw.push(0xFEu8)
+    raw.push(0x89u8)
+    raw.push(0xAAu8)
+    let block = parse_block(raw, false)?
+    assert block.track_number == 2
+    assert block.local_timestamp == (0 - 2)
+    assert !block_is_keyframe(block.clone())
+    assert !block_keyframe(block.clone())
+    assert !block_discardable(block.clone())
+    assert block.invisible
+    block_set_group(mut block, false)
+    assert block_keyframe(block.clone())
+    assert !block_is_keyframe(block.clone())
+    block_set_group(mut block, true)
+    assert !block_keyframe(block.clone())
+    block_set_keyframe(mut block, true)
+    assert block_keyframe(block.clone())
+    block_set_discardable(mut block, true)
+    assert !block_discardable(block.clone())
+}
+
+test "two-byte track number and negative timestamp round-trip" {
+    let block = new_block(true)
+    block_set_track(mut block, 200)
+    assert block_set_timestamp(mut block, 0 - 2000000, 0, 1000000)
+    assert block.local_timestamp == (0 - 2)
+    block_set_keyframe(mut block, true)
+    let frame = fill_bytes(1, 0x7Eu8)
+    block_append_frame(mut block, frame, INVALID_TIMESTAMP, 1000000, 0, 1000000)
+    block_set_lacing(mut block, LACING_NONE)
+    let bytes = render_block(mut block)?
+    assert bytes.len() == 6
+    assert bytes[0] == 0x40u8
+    assert bytes[1] == 0xC8u8
+    assert bytes[2] == 0xFFu8
+    assert bytes[3] == 0xFEu8
+    assert bytes[4] == 0x80u8
+    assert bytes[5] == 0x7Eu8
+    let back = parse_block(bytes.clone(), true)?
+    assert back.track_number == 200
+    assert back.local_timestamp == (0 - 2)
+    assert block_keyframe(back.clone())
+    let _ok = block_read_data(mut back, bytes)?
+    let got = block_get_frame(back, 0, true)?
+    assert got.data[0] == 0x7Eu8
+}
+
+test "timestamp scale truncates toward zero and rejects an i16 overflow" {
+    let block = new_block(true)
+    assert block_set_timestamp(mut block, 1500, 0, 1000)
+    assert block.local_timestamp == 1
+    assert block_set_timestamp(mut block, 0 - 1500, 0, 1000)
+    assert block.local_timestamp == (0 - 1)
+    assert !block_set_timestamp(mut block, 32768 * 1000, 0, 1000)
+    assert !block_set_timestamp(mut block, 0 - 32769 * 1000, 0, 1000)
+    link_block_read_segment_info(mut block, 1000, 1, true)
+    block.local_timestamp = 4
+    block.local_timestamp_used = true
+    block.global_timestamp = INVALID_TIMESTAMP
+    let abs = block_timestamp(mut block, 5000)
+    assert abs == 9000
+    assert block.global_timestamp == 9000
+    assert block_timestamp(mut block, 0) == 9000
+}
+
+test "xiph 255 continuation, a zero-byte frame, and ebml negative deltas" {
+    let block = new_block(true)
+    block_set_track(mut block, 1)
+    block_set_keyframe(mut block, true)
+    let a = fill_bytes(255, 0x11u8)
+    let b = fill_bytes(0, 0x22u8)
+    let c = fill_bytes(1, 0x33u8)
+    block_append_frame(mut block, a, 0, INVALID_TIMESTAMP, 0, 1000000)
+    block_append_frame(mut block, b, INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1000000)
+    block_append_frame(mut block, c, INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1000000)
+    block_set_lacing(mut block, LACING_XIPH)
+    let bytes = render_block(mut block)?
+    let back = parse_block(bytes.clone(), true)?
+    assert back.lacing == LACING_XIPH
+    assert block_get_frame_count(back.clone()) == 3
+    assert block_get_length(back.clone(), 0) == 255
+    assert block_get_length(back.clone(), 1) == 0
+    assert block_get_length(back.clone(), 2) == 1
+    assert block_laced(back.clone())
+    let _ok = block_read_data(mut back, bytes)?
+    let f0 = block_get_frame(back.clone(), 0, true)?
+    let f1 = block_get_frame(back.clone(), 1, true)?
+    let f2 = block_get_frame(back, 2, true)?
+    assert f0.data.len() == 255
+    assert f0.data[0] == 0x11u8
+    assert f1.data.len() == 0
+    assert f2.data[0] == 0x33u8
+
+    let ebml = new_block(true)
+    block_set_track(mut ebml, 1)
+    assert block_set_timestamp(mut ebml, 0, 0, 1000000)
+    block_set_keyframe(mut ebml, true)
+    block_append_frame(mut ebml, fill_bytes(20, 0x01u8), INVALID_TIMESTAMP, 10, 0, 1000000)
+    block_append_frame(mut ebml, fill_bytes(5, 0x02u8), INVALID_TIMESTAMP, 10, 0, 1000000)
+    block_append_frame(mut ebml, fill_bytes(5, 0x03u8), INVALID_TIMESTAMP, 10, 0, 1000000)
+    block_set_lacing(mut ebml, LACING_EBML)
+    ebml.global_timestamp = 0
+    assert block_get_frame_end(ebml.clone(), 0) == 10
+    assert block_get_frame_start(ebml.clone(), 1) == 10
+    let encoded = render_block(mut ebml)?
+    let parsed = parse_block(encoded, true)?
+    assert parsed.lacing == LACING_EBML
+    assert block_get_length(parsed.clone(), 0) == 20
+    assert block_get_length(parsed.clone(), 1) == 5
+    assert block_get_length(parsed.clone(), 2) == 5
+    assert block_get_frame_start(parsed, 0) == INVALID_TIMESTAMP
+}
+
+test "fixed-size lacing and a remainder that does not divide" {
+    let block = new_block(true)
+    block_set_track(mut block, 1)
+    assert block_set_timestamp(mut block, 0, 0, 1)
+    block_append_frame(mut block, fill_bytes(4, 0xABu8), INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1)
+    block_append_frame(mut block, fill_bytes(4, 0xCDu8), INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1)
+    block_set_lacing(mut block, LACING_FIXED)
+    let bytes = render_block(mut block)?
+    let back = parse_block(bytes.clone(), true)?
+    assert back.lacing == LACING_FIXED
+    assert block_get_length(back.clone(), 0) == 4
+    assert block_get_length(back.clone(), 1) == 4
+    assert back.first_frame_offset == 5
+    let bad: Vec<u8> = []
+    bad.push(0x81u8)
+    bad.push(0x00u8)
+    bad.push(0x00u8)
+    bad.push(0x84u8)
+    bad.push(0x01u8)
+    bad.push(0x01u8)
+    bad.push(0x02u8)
+    bad.push(0x03u8)
+    bad.push(0x04u8)
+    bad.push(0x05u8)
+    assert parse_error(bad, true) == 3u8
+}
+
+test "ebml lacing with a single frame stores the remainder and a short lace fails" {
+    let one: Vec<u8> = []
+    one.push(0x81u8)
+    one.push(0x00u8)
+    one.push(0x01u8)
+    one.push(0x86u8)
+    one.push(0x00u8)
+    one.push(0xAAu8)
+    one.push(0xBBu8)
+    let block = parse_block(one, true)?
+    assert block.lacing == LACING_EBML
+    assert block.local_timestamp == 1
+    assert block_get_frame_count(block.clone()) == 1
+    assert block_get_length(block.clone(), 0) == 2
+    let short: Vec<u8> = []
+    short.push(0x81u8)
+    short.push(0x00u8)
+    short.push(0x00u8)
+    short.push(0x86u8)
+    assert parse_error(short, true) == 1u8
+    let wide: Vec<u8> = []
+    wide.push(0x20u8)
+    wide.push(0x01u8)
+    wide.push(0x00u8)
+    wide.push(0x00u8)
+    wide.push(0x80u8)
+    assert parse_error(wide, true) == 2u8
+}
+
+test "partial read keeps offsets and header strip grows logical sizes" {
+    let payload: Vec<u8> = []
+    payload.push(0x81u8)
+    payload.push(0x00u8)
+    payload.push(0x00u8)
+    payload.push(0x80u8)
+    payload.push(0x01u8)
+    payload.push(0x02u8)
+    let file: Vec<u8> = []
+    file.push(0x00u8)
+    let i = 0
+    while i < payload.len() {
+        file.push(payload[i])
+        i = i + 1
+    }
+    let block = parse_block_at(file.clone(), 1, payload.len(), true)?
+    assert block.first_frame_offset == 5
+    assert !block.data_set
+    let prefix: Vec<u8> = []
+    prefix.push(0xF0u8)
+    prefix.push(0x0Du8)
+    assert block_apply_header_strip(mut block, prefix)
+    assert block_get_length(block.clone(), 0) == 4
+    assert block.disk_sizes[0] == 2
+    let _ok = block_read_data(mut block, file)?
+    let frame = block_get_frame(block.clone(), 0, true)?
+    assert frame.data.len() == 4
+    assert frame.data[0] == 0xF0u8
+    assert frame.data[1] == 0x0Du8
+    assert frame.data[2] == 0x01u8
+    assert frame.data[3] == 0x02u8
+    assert block_frame_file_offset(block.clone(), 0)? == 5
+    assert duration_error(block) == 5u8
+}
+
+fn duration_error(block: Block) -> u8 {
+    try {
+        let _v = block_process_frame_durations(block)?
+        0u8
+    } catch {
+        BlockError.Truncated => 1u8,
+        BlockError.Invalid => 2u8,
+        BlockError.BadLace => 3u8,
+        BlockError.NotLoaded => 4u8,
+        BlockError.Deferred => 5u8,
+    }
+}
+
+test "auto lacing picks fixed for equal frames and ebml when the headers tie" {
+    let block = new_block(true)
+    block_set_track(mut block, 3)
+    block_set_keyframe(mut block, true)
+    block_append_frame(mut block, fill_bytes(3, 0x01u8), 0, INVALID_TIMESTAMP, 0, 1)
+    block_append_frame(mut block, fill_bytes(3, 0x02u8), INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1)
+    assert block_laced(block.clone())
+    let bytes = render_block(mut block)?
+    let back = parse_block(bytes, true)?
+    assert back.lacing == LACING_FIXED
+    assert back.track_number == 3
+    let mixed = new_block(false)
+    block_set_track(mut mixed, 1)
+    assert block_set_timestamp(mut mixed, 0, 0, 1)
+    block_append_frame(mut mixed, fill_bytes(20, 0x01u8), INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1)
+    block_append_frame(mut mixed, fill_bytes(5, 0x02u8), INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1)
+    block_append_frame(mut mixed, fill_bytes(5, 0x03u8), INVALID_TIMESTAMP, INVALID_TIMESTAMP, 0, 1)
+    let encoded = render_block(mut mixed)?
+    let parsed = parse_block(encoded, false)?
+    assert parsed.lacing == LACING_EBML
+    assert !parsed.is_keyframe
+}
