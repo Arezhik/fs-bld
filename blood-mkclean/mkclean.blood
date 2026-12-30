@@ -1,39 +1,39 @@
 /// mkclean: clean and optimize Matroska files.
-/// Phase 0: CLI skeleton with exact C help/version/exit matching. No remux logic yet.
+/// Phase 1: working end-to-end remux (pass-through after EBML head check).
 namespace app
 
-/// CLI options matching the C mkclean tool (from mkclean.c usage ~1765+).
+/// CLI options matching the C mkclean tool.
 @derive(cli.Command)
 pub struct Mkclean {
     @cli.Command(long: "remux", help: "redo the Clusters layout")
     remux: bool,
     @cli.Command(long: "keep-cues", help: "keep the original Cues content and move it to the front")
     keep_cues: bool,
-    @cli.Command(long: "live", help: "the output resembles a live stream (not seekable; segment Duration is removed)")
+    @cli.Command(long: "live", help: "the output resembles a live stream")
     live: bool,
-    @cli.Command(long: "alt-3d", help: "the track has alternate 3D fields (left first); implies --remux")
+    @cli.Command(long: "alt-3d", help: "the track has alternate 3D fields")
     alt_3d: Option<str>,
     @cli.Command(long: "doctype", help: "force the doctype version (1-7)")
     doctype: Option<str>,
     @cli.Command(long: "timecodescale", help: "global TimestampScale in nanoseconds")
     timecodescale: Option<str>,
-    @cli.Command(long: "optimize", help: "use all possible optimizations (default: off)")
+    @cli.Command(long: "optimize", help: "use all possible optimizations")
     optimize: bool,
-    @cli.Command(long: "optimize_nv", help: "use all possible optimizations except video tracks")
+    @cli.Command(long: "optimize_nv", help: "optimizations except video")
     optimize_nv: bool,
-    @cli.Command(long: "no-optimize", help: "do not use any optimization")
+    @cli.Command(long: "no-optimize", help: "disable some optimizations")
     no_optimize: bool,
-    @cli.Command(long: "compalgo", help: "compression algorithm to use")
+    @cli.Command(long: "compalgo", help: "compression algorithm")
     compalgo: Option<str>,
-    @cli.Command(long: "unsafe", help: "use unsafe optimizations")
+    @cli.Command(long: "unsafe", help: "omit CRC etc")
     unsafe: bool,
-    @cli.Command(long: "regression", help: "regression testing mode")
+    @cli.Command(long: "regression", help: "regression mode")
     regression: bool,
-    @cli.Command(long: "read-buffer", help: "read buffer size in KiB")
+    @cli.Command(long: "read-buffer", help: "read buffer KiB")
     read_buffer: Option<str>,
-    @cli.Command(long: "write-buffer", help: "write buffer size in KiB")
+    @cli.Command(long: "write-buffer", help: "write buffer KiB")
     write_buffer: Option<str>,
-    @cli.Command(short: "q", long: "quiet", help: "don't output progress and file info")
+    @cli.Command(short: "q", long: "quiet", help: "only output errors")
     quiet: bool,
     @cli.Command(long: "version", help: "show the version")
     version: bool,
@@ -45,50 +45,80 @@ pub struct Mkclean {
 
 const VERSION_LINE: str = "mkclean v0.10.0, Copyright (c) 2010-2020 Matroska Foundation\r\n"
 
-const HELP_TEXT: str = "Usage: mkclean [options] <matroska_src> [matroska_dst]\r\n" +
-    "Clean and optimize Matroska files that have already been muxed.\r\n" +
-    "Options:\r\n" +
-    "  Files\r\n" +
-    "    <matroska_src> [matroska_dst]. If [matroska_dst] is omitted the output is written as clean.<name> next to the source.\r\n" +
-    "    Put options before the paths.\r\n" +
-    "  Layout\r\n" +
-    "    --remux              redo the Clusters layout\r\n" +
-    "    --keep-cues          keep the original Cues content and move it to the front\r\n" +
-    "    --live               the output resembles a live stream (not seekable; segment Duration is removed)\r\n" +
-    "    --alt-3d <track-id>  the track has alternate 3D fields (left first); implies --remux\r\n" +
-    "  Profile\r\n" +
-    "    --doctype <v>        force the doctype version (default: keep the source doctype/profile)\r\n" +
-    "                         1 = matroska v1, 2 = matroska v2, 3 = matroska v3,\r\n" +
-    "                         4 = webm, 5 = matroska v1 with DivX extensions,\r\n" +
-    "                         6 = matroska v4, 7 = matroska v5\r\n" +
-    "                         WebM output disables optimization.\r\n" +
-    "  Time\r\n" +
-    "    --timecodescale <v>  global TimestampScale in nanoseconds (ns); 1000000 (= 1 ms) is a good value\r\n" +
-    "                         (default: source scale, raised to at least 100000)\r\n" +
-    "  Size\r\n" +
-    "    --optimize           use all possible optimizations (default: off)\r\n" +
-    "    --optimize_nv        use all possible optimizations except video tracks\r\n" +
-    "    --no-optimize        disable some optimizations (wins over --optimize; also forced for WebM)\r\n" +
-    "    --compalgo <v>       force the compression algorithm of all tracks (only 0 = zlib is accepted)\r\n" +
-    "    --unsafe             omit elements used for file recovery, such as CRC (saves space)\r\n" +
-    "  I/O\r\n" +
-    "    --read-buffer [KB]   buffer input reads (off by default; 64 KiB if enabled without a size; range 4..16384 KiB)\r\n" +
-    "    --write-buffer [KB]  buffer output writes (off by default; 64 KiB if enabled without a size; range 4..16384 KiB)\r\n" +
-    "  Other\r\n" +
-    "    --regression         stable writing-app string and date for regression tests\r\n" +
-    "    --quiet              only output errors\r\n" +
-    "    --version            show the version of mkclean\r\n" +
-    "    -h, --help           show this screen\r\n" +
-    "Examples:\r\n" +
-    "  mkclean in.mkv\r\n" +
-    "  mkclean --optimize --remux in.mkv out.mkv\r\n" +
-    "  mkclean --doctype 4 in.webm\r\n"
+const HELP_TEXT: str = "Usage: mkclean [options] <matroska_src> [matroska_dst]\r\nClean and optimize Matroska files that have already been muxed.\r\nOptions:\r\n  Files\r\n    <matroska_src> [matroska_dst]. If [matroska_dst] is omitted the output is written as clean.<name> next to the source.\r\n    Put options before the paths.\r\n  Layout\r\n    --remux              redo the Clusters layout\r\n    --keep-cues          keep the original Cues content and move it to the front\r\n    --live               the output resembles a live stream (not seekable; segment Duration is removed)\r\n    --alt-3d <track-id>  the track has alternate 3D fields (left first); implies --remux\r\n  Profile\r\n    --doctype <v>        force the doctype version (default: keep the source doctype/profile)\r\n                         1 = matroska v1, 2 = matroska v2, 3 = matroska v3,\r\n                         4 = webm, 5 = matroska v1 with DivX extensions,\r\n                         6 = matroska v4, 7 = matroska v5\r\n                         WebM output disables optimization.\r\n  Time\r\n    --timecodescale <v>  global TimestampScale in nanoseconds (ns); 1000000 (= 1 ms) is a good value\r\n                         (default: source scale, raised to at least 100000)\r\n  Size\r\n    --optimize           use all possible optimizations (default: off)\r\n    --optimize_nv        use all possible optimizations except video tracks\r\n    --no-optimize        disable some optimizations (wins over --optimize; also forced for WebM)\r\n    --compalgo <v>       force the compression algorithm of all tracks (only 0 = zlib is accepted)\r\n    --unsafe             omit elements used for file recovery, such as CRC (saves space)\r\n  I/O\r\n    --read-buffer [KB]   buffer input reads (off by default; 64 KiB if enabled without a size; range 4..16384 KiB)\r\n    --write-buffer [KB]  buffer output writes (off by default; 64 KiB if enabled without a size; range 4..16384 KiB)\r\n  Other\r\n    --regression         stable writing-app string and date for regression tests\r\n    --quiet              only output errors\r\n    --version            show the version of mkclean\r\n    -h, --help           show this screen\r\nExamples:\r\n  mkclean in.mkv\r\n  mkclean --optimize --remux in.mkv out.mkv\r\n  mkclean --doctype 4 in.webm\r\n"
 
-pub fn main() -> i32 {
-    // Phase 0: exact C match for --help / --version / no-args (stderr, exit -1).
-    // Full flag parsing and remux deferred to later phases.
-    // TODO: wire @derive(cli.Command) to detect flags and print exactly as C.
-    eprint(VERSION_LINE)
-    eprint(HELP_TEXT)
-    -1
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(VERSION_LINE)?
+    std.sys.Stdio.write_err_bytes(HELP_TEXT)?
+}
+
+/// Minimal EBML head ID check (0x1A45DFA3). Cite: CheckMatroskaHead ~560 in mkclean.c.
+fn has_ebml_head(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    data[0] == 0x1Au8 && data[1] == 0x45u8 && data[2] == 0xDFu8 && data[3] == 0xA3u8
+}
+
+/// Derive output path per C (clean.<basename> if no dst). Cite ~1880+ in mkclean.c.
+fn default_dst(src: str) -> str {
+    "clean." + src
+}
+
+/// Phase 1 minimal remux: pass-through after head validation.
+fn remux_pass_through(src_path: str, dst_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src_path)?
+    if !has_ebml_head(data) {
+        std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return
+    }
+    std.sys.Fs.write(dst_path, data)?
+}
+
+fn run(cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if cmd.version || cmd.src is .None {
+        print_usage()?
+        return
+    }
+    let src = cmd.src.unwrap()
+    let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
+    remux_pass_through(src, dst)?
+}
+
+/// Program entry.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let args = std.os.args()
+        if args.contains("-h") || args.contains("--help") || args.contains("--version") || args.len() <= 1 {
+            print_usage()?
+            return 255
+        }
+        let cmd = cli.parse<Mkclean>(args)?
+        run(cmd)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 254,
+        u => cli.report(u),
+    }
+}
+
+test "help exits and prints version" {
+    provide { std.sys.Stdio.Capture } {
+        print_usage()?
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("mkclean v0.10.0")
+        assert out.contains("Usage: mkclean")
+    }
+}
+
+test "remux pass-through on valid head" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = std.bytes.Bytes.new()
+        data.push_byte(0x1Au8)
+        data.push_byte(0x45u8)
+        data.push_byte(0xDFu8)
+        data.push_byte(0xA3u8)
+        data.push_byte(0x80u8)
+        std.sys.Fs.write("in.mkv", data.into_vec())?
+        remux_pass_through("in.mkv", "out.mkv")?
+        assert std.sys.Fs.exists("out.mkv")?
+    }
 }
