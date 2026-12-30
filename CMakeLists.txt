@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project("fs-bld mkparts" LANGUAGES C)
+project("fs-bld" LANGUAGES C)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -33,3 +33,4 @@ add_subdirectory("corec")
 add_subdirectory("libebml2")
 add_subdirectory("libmatroska2")
 add_subdirectory("mkparts")
+add_subdirectory("mkclean")
