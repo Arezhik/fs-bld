@@ -22,7 +22,7 @@ fn lookup_kind(reg: ebml2.context.Registry, id: u32, allow_dummy: bool) -> Optio
     .None
 }
 
-pub fn find_next_element(mut doc: ebml2.element.Document, buf: [u8], start: u64, parent_end: i64, allow_dummy: bool, reg: ebml2.context.Registry) -> FindResult fails { ParseError } {
+pub fn find_next_element(mut doc: ebml2.element.Document, buf: [u8], start: u64, parent_end: i64, allow_dummy: bool, reg: ebml2.context.Registry, clamp_eof: bool) -> FindResult fails { ParseError } {
     if parent_end != corec.error.INVALID_FILEPOS && start.to_i64() >= parent_end {
         return FindResult { found: .None, upper_levels: 1, next_pos: start }
     }
@@ -68,6 +68,9 @@ pub fn find_next_element(mut doc: ebml2.element.Document, buf: [u8], start: u64,
         }
         if coded.is_unknown {
             let end = if parent_end != corec.error.INVALID_FILEPOS { parent_end } else { buf.len().to_i64() }
+            if end > buf.len().to_i64() {
+                end = buf.len().to_i64()
+            }
             let id = ebml2.element.Document.create(mut doc, ebml_id, kind)
             ebml2.element.force_position(mut doc, id, pos.to_i64(), size_pos.to_i64(), end)
             ebml2.element.set_size_length(mut doc, id, coded.width)
@@ -75,15 +78,16 @@ pub fn find_next_element(mut doc: ebml2.element.Document, buf: [u8], start: u64,
             let levels: i32 = if ebml2.context.is_global(ebml_id) { -1 } else { 0 }
             return FindResult { found: .Some(id), upper_levels: levels, next_pos: data_pos }
         }
+        let use_value = coded.value
         let end_off = data_pos.to_i64() + coded.value.to_i64()
-        if end_off > buf.len().to_i64() {
+        if end_off > buf.len().to_i64() && !(clamp_eof && data_pos <= buf.len()) {
             fail ParseError.PastEof
         }
         if parent_end != corec.error.INVALID_FILEPOS && end_off > parent_end {
             return FindResult { found: .None, upper_levels: 1, next_pos: pos }
         }
         let id = ebml2.element.Document.create(mut doc, ebml_id, kind)
-        ebml2.element.force_size(mut doc, id, coded.value.to_i64())
+        ebml2.element.force_size(mut doc, id, use_value.to_i64())
         ebml2.element.set_size_length(mut doc, id, coded.width)
         ebml2.element.force_position(mut doc, id, pos.to_i64(), size_pos.to_i64(), end_off)
         let levels: i32 = if ebml2.context.is_global(ebml_id) { -1 } else { 0 }
@@ -114,7 +118,7 @@ pub fn read_master(mut doc: ebml2.element.Document, parent: corec.node.NodeId, b
         if parent_end != corec.error.INVALID_FILEPOS && pos.to_i64() >= parent_end {
             break
         }
-        let found = find_next_element(mut doc, buf, pos, parent_end, true, reg)?
+        let found = find_next_element(mut doc, buf, pos, parent_end, true, reg, false)?
         if found.upper_levels > 0 {
             break
         }
@@ -153,7 +157,7 @@ test "ebml head bytes are a head and a truncated element is refused" {
     let doc = ebml2.element.Document.new()
     let reg = ebml2.context.Registry.new()
     let refused = try {
-        let _ = find_next_element(mut doc, trunc, 0, corec.error.INVALID_FILEPOS, false, reg)?
+        let _ = find_next_element(mut doc, trunc, 0, corec.error.INVALID_FILEPOS, false, reg, false)?
         false
     } catch {
         ParseError.PastEof => true,
@@ -174,7 +178,7 @@ test "unknown size ends at eof and a bad id resyncs one byte" {
     let reg = ebml2.context.Registry.new()
     ebml2.context.Registry.register(mut reg, 0x18538067u32, ebml2.context.KIND_MASTER, [])
     let doc = ebml2.element.Document.new()
-    let found = find_next_element(mut doc, unknown, 0, corec.error.INVALID_FILEPOS, false, reg)?
+    let found = find_next_element(mut doc, unknown, 0, corec.error.INVALID_FILEPOS, false, reg, false)?
     let id = found.found.get()?
     assert ebml2.element.is_finite(doc, id) == false
     assert ebml2.element.data_size(doc, id) == corec.error.INVALID_FILEPOS
@@ -186,17 +190,30 @@ test "unknown size ends at eof and a bad id resyncs one byte" {
     synced.push(0x80u8)
     let doc2 = ebml2.element.Document.new()
     let reg2 = ebml2.context.Registry.new()
-    let hit = find_next_element(mut doc2, synced, 0, corec.error.INVALID_FILEPOS, false, reg2)?
+    let hit = find_next_element(mut doc2, synced, 0, corec.error.INVALID_FILEPOS, false, reg2, false)?
     let void_id = hit.found.get()?
     assert ebml2.element.Document.body(doc2, void_id).ebml_id == ebml2.context.EBML_VOID_ID
     assert hit.upper_levels == -1
+}
+
+test "clamp keeps a truncated element and shortens its size to the buffer" {
+    let trunc: Vec<u8> = []
+    trunc.push(0xECu8)
+    trunc.push(0x82u8)
+    let doc = ebml2.element.Document.new()
+    let reg = ebml2.context.Registry.new()
+    let found = find_next_element(mut doc, trunc, 0, corec.error.INVALID_FILEPOS, false, reg, true)?
+    let id = found.found.get()?
+    assert ebml2.element.is_finite(doc, id)
+    assert ebml2.element.data_size(doc, id) == 2
+    assert ebml2.element.end_position(doc, id) == 4
 }
 
 test "upper level when the cursor is past the parent end" {
     let doc = ebml2.element.Document.new()
     let reg = ebml2.context.Registry.new()
     let buf: Vec<u8> = []
-    let found = find_next_element(mut doc, buf, 4, 4, true, reg)?
+    let found = find_next_element(mut doc, buf, 4, 4, true, reg, false)?
     assert found.upper_levels == 1
     assert found.found is .None
 }

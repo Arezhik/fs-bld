@@ -181,7 +181,9 @@ pub fn update_size(mut doc: ebml2.element.Document, id: corec.node.NodeId, with_
         let updated = ebml2.element.Document.body(doc, id)
         updated.data_size = sum
         updated.need_size_update = false
-        updated.is_finite = true
+        // Keep an unknown-size master unknown. C's UpdateDataSize fills DataSize
+        // and leaves the infinite flag set, so a cluster read as unknown renders
+        // as a 1-byte 0xFF after ReduceSize clears SizeLength.
         ebml2.element.Document.set_body(mut doc, id, move updated)
         return sum
     }

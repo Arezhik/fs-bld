@@ -364,6 +364,13 @@ fn quiet_cmd(src: str, dst: str) -> Mkclean {
 test "default dst keeps the source directory" {
     assert default_dst("dir/file.mkv") == "dir/clean.file.mkv"
     assert default_dst("file.mkv") == "clean.file.mkv"
+    assert default_dst("dir.with.dots/noext") == "dir.with.dots/clean.noext"
+    assert default_dst("a.b.c.mkv") == "clean.a.b.c.mkv"
+    assert default_dst(".hidden.mkv") == "clean..hidden.mkv"
+    assert default_dst("comma, name.mkv") == "clean.comma, name.mkv"
+    assert default_dst("Café – 日本語 clip.mkv") == "clean.Café – 日本語 clip.mkv"
+    assert default_dst("dir.with.dots/Café – 日本語 clip.mkv") == "dir.with.dots/clean.Café – 日本語 clip.mkv"
+    assert default_dst("spaced dir/comma, name.mkv") == "spaced dir/clean.comma, name.mkv"
 }
 
 test "help exits and prints version" {
