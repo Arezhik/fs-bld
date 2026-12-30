@@ -20,3 +20,12 @@ Real MKV fixtures to be recorded once C binary is built from import PR #41.
 - --quiet: suppress non-error output
 - --compalgo, --unsafe, --regression, --live, --alt-3d, --doctype, --timecodescale: accepted and applied
 - Side-by-side with C on real MKVs required before close
+
+## Phase 2 remaining transforms (cite C)
+- OptimizeCues ~534
+- GenerateCueEntries ~754
+- LinkClusters / SettleClustersWithCues
+- CleanTracks ~977
+- ShrinkCommonHeader / BlockIsCompressed
+- Exact warning texts, Void/CRC32 reporting, progress dots
+- Side-by-side real MKV content match vs C
