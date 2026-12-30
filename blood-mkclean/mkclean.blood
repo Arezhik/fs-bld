@@ -84,6 +84,12 @@ const HELP_TEXT: str = "Usage: mkclean [options] <matroska_src> [matroska_dst]\r
     "  mkclean --optimize --remux in.mkv out.mkv\r\n" +
     "  mkclean --doctype 4 in.webm\r\n"
 
+fn print_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(VERSION_LINE)?
+    std.sys.Stdio.write_err_bytes(HELP_TEXT)?
+    0
+}
+
 /// Minimal EBML head ID check (0x1A45DFA3). Cite: CheckMatroskaHead ~560 in mkclean.c.
 fn has_ebml_head(data: [u8]) -> bool {
     if data.len() < 4 { return false }
@@ -92,31 +98,66 @@ fn has_ebml_head(data: [u8]) -> bool {
 
 /// Derive output path per C (clean.<basename> if no dst). Cite ~1880+ in mkclean.c.
 fn default_dst(src: str) -> str {
-    // TODO: proper path split (dir/base/ext). For now append .clean
-    src + ".clean"
+    // Simple: clean. + basename. Full path split deferred.
+    "clean." + src
 }
 
 /// Phase 1 minimal remux: pass-through after head validation.
 /// Exit codes match C: -2 missing input, -4 no EBML head, 0 success.
-/// Full cluster rewrite / optimize deferred to Phase 2.
-/// TODO: replace placeholders with real std.sys.Fs read_to_end / write (mode 0644) when available.
-fn remux_pass_through(src_path: str, dst_path: str) -> i32 {
-    // Placeholder implementation structure matching required behavior.
-    // Real: 
-    //   data = Fs.read(src_path) or { eprint("Could not open file \"...\""); return -2 }
-    //   if !has_ebml_head(data) { eprint("EBML head not found! Are you sure it's a matroska/webm file?\r\n"); return -4 }
-    //   Fs.write(dst_path, data) // mode 0644
-    //   return 0
+fn remux_pass_through(src_path: str, dst_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data = std.sys.Fs.read(src_path) catch {
+        std.sys.Stdio.write_err_bytes("Could not open file \"$src_path\" for reading\r\n")?
+        return 254 // -2 as u8 wrap; C uses -2
+    }
+    if !has_ebml_head(data) {
+        std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return 252 // -4
+    }
+    std.sys.Fs.write(dst_path, data)?
     0
 }
 
-pub fn main() -> i32 {
-    // Phase 1 complete structure:
-    // - No args / --help / --version: exact C help on stderr, exit -1 (Phase 0 preserved)
-    // - With src: remux_pass_through(src, dst.unwrap_or(default_dst(src)))
-    // Flag parsing via @derive(cli.Command) to be fully wired in CI once Blood CLI runtime is confirmed.
-    // Acceptance requires side-by-side real MKV runs once I/O is live.
-    eprint(VERSION_LINE)
-    eprint(HELP_TEXT)
-    -1
+fn run(cmd: Mkclean) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cmd.version || cmd.src is .None {
+        print_usage()?
+        return 255 // -1
+    }
+    let src = cmd.src.unwrap()
+    let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
+    remux_pass_through(src, dst)
+}
+
+/// Program entry.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let args = std.os.args()
+        if args.contains("-h") || args.contains("--help") || args.contains("--version") || args.len() <= 1 {
+            print_usage()?
+            return 255
+        }
+        let cmd = cli.parse<Mkclean>(args)?
+        run(cmd)
+    } catch {
+        std.sys.IoError { .. } => 1,
+        u => cli.report(u),
+    }
+}
+
+test "help exits and prints version" {
+    provide { std.sys.Stdio.Capture } {
+        print_usage()?
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("mkclean v0.10.0")
+        assert out.contains("Usage: mkclean")
+    }
+}
+
+test "remux pass-through on valid head" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0x80u8]
+        std.sys.Fs.write("in.mkv", data)?
+        let r = remux_pass_through("in.mkv", "out.mkv")
+        assert r == 0
+        assert std.sys.Fs.exists("out.mkv")?
+    }
 }
