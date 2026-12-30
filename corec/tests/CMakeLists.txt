@@ -13,6 +13,11 @@ endif (CYGWIN)
 add_executable("file_test" file_test.c)
 target_link_libraries("file_test" PUBLIC "corec")
 
+# Issue #9: C vectors for SplitPath, ASCII compare, and StringToInt.
+add_executable("corec_parity_test" corec_parity_test.c)
+target_link_libraries("corec_parity_test" PUBLIC "corec")
+add_test(NAME corec_parity_test COMMAND corec_parity_test)
+
 add_executable("node_test" node_test.c)
 target_link_libraries("node_test" PUBLIC "corec")
 

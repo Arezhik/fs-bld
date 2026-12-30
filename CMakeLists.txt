@@ -29,6 +29,10 @@ if(DEV_MODE)
   add_c_flag_if_supported(-Wall -Wextra -Wpedantic -Wfatal-errors)
 endif()
 
+# --- MEDIA-FORGE FORK START: ctest sees the corec parity test ---
+include(CTest)
+# --- MEDIA-FORGE FORK END ---
+
 add_subdirectory("corec")
 add_subdirectory("libebml2")
 add_subdirectory("libmatroska2")

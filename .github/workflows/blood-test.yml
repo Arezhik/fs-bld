@@ -6,11 +6,13 @@ on:
     paths:
       - 'blood/**'
       - 'blood-mkclean/**'
+      - 'blood-corec/**'
       - '.github/workflows/blood-test.yml'
   pull_request:
     paths:
       - 'blood/**'
       - 'blood-mkclean/**'
+      - 'blood-corec/**'
       - '.github/workflows/blood-test.yml'
 
 jobs:
@@ -24,7 +26,7 @@ jobs:
 
       - name: Install Blood
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.27
           echo "$HOME/.blood/bin" >> $GITHUB_PATH
 
       - name: Run mkparts Blood tests
@@ -41,9 +43,26 @@ jobs:
 
       - name: Install Blood
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.27
           echo "$HOME/.blood/bin" >> $GITHUB_PATH
 
       - name: Run mkclean Blood tests
         working-directory: blood-mkclean
+        run: blood test
+
+  test-corec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.27
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Run corec Blood tests
+        working-directory: blood-corec
         run: blood test

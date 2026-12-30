@@ -1,0 +1,177 @@
+namespace corec.path
+
+pub struct SplitPathResult {
+    pub dir: str
+    pub name: str
+    pub ext: str
+}
+
+fn is_sep(c: u8) -> bool {
+    c == 47 || c == 92
+}
+
+fn slice_at(s: str, start: u64, end: u64) -> str {
+    if start >= s.len() || start >= end { return "" }
+    let stop = if end > s.len() { s.len() } else { end }
+    let a = s.floor_char_boundary(start)
+    let b = s.floor_char_boundary(stop)
+    if a >= b { return "" }
+    let part = s[a..b]
+    part.clone()
+}
+
+fn find_scheme(s: str) -> Option<u64> {
+    if s.len() < 3 { return .None }
+    let limit = s.len() - 2
+    for i in 0..limit {
+        if s.byte(i) == 58 && s.byte(i + 1) == 47 && s.byte(i + 2) == 47 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn prefix_is(url: str, prefix: str) -> bool {
+    corec.text.tcsnicmp_ascii(url, prefix, prefix.len()) == 0
+}
+
+fn is_local_scheme(url: str) -> bool {
+    prefix_is(url, "file") || prefix_is(url, "conf") || prefix_is(url, "res") ||
+        prefix_is(url, "root") || prefix_is(url, "mem") || prefix_is(url, "pose") ||
+        prefix_is(url, "vol") || prefix_is(url, "slot") || prefix_is(url, "simu") ||
+        prefix_is(url, "local") || prefix_is(url, "sdcard")
+}
+
+fn rfind_sep_from(s: str, start: u64) -> Option<u64> {
+    if start >= s.len() { return .None }
+    let i = s.len()
+    loop {
+        if i == start { return .None }
+        i = i - 1
+        if is_sep(s.byte(i)) { return .Some(i) }
+    }
+}
+
+fn rfind_dot(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let i = s.len()
+    loop {
+        if i == 0 { return .None }
+        i = i - 1
+        if s.byte(i) == 46 { return .Some(i) }
+    }
+}
+
+pub fn split_path(path: str) -> SplitPathResult {
+    let scheme_at = find_scheme(path)
+    let body_start: u64 = if scheme_at is .Some(at) { at + 3 } else { 0 }
+    let has_host = if scheme_at is .Some(_) { !is_local_scheme(path) } else { false }
+    let sep = rfind_sep_from(path, body_start)
+    let dir = if sep is .Some(at) {
+        slice_at(path, 0, at)
+    } else if has_host {
+        path.clone()
+    } else {
+        slice_at(path, 0, body_start)
+    }
+    let rest = if sep is .Some(at) {
+        slice_at(path, at + 1, path.len())
+    } else if has_host {
+        ""
+    } else {
+        slice_at(path, body_start, path.len())
+    }
+    let dot = rfind_dot(rest)
+    if dot is .Some(d) {
+        let name = slice_at(rest, 0, d)
+        let ext_at = if d + 1 < rest.len() { d + 1 } else { d }
+        let ext = slice_at(rest, ext_at, rest.len())
+        return SplitPathResult { dir: dir, name: name, ext: ext }
+    }
+    SplitPathResult { dir: dir, name: rest, ext: "" }
+}
+
+pub fn add_path_delimiter(dir: str) -> str {
+    if dir.len() == 0 { return "" }
+    let last = dir.byte(dir.len() - 1)
+    if last == 47 || last == 92 { return dir.clone() }
+    let out = dir.clone()
+    out.push("/")
+    out
+}
+
+pub fn mkclean_default_output_path(src: str) -> str {
+    let parts = split_path(src)
+    let out = if parts.dir.len() == 0 { "" } else { add_path_delimiter(parts.dir) }
+    let path = out.clone()
+    path.push("clean.")
+    path.push(parts.name)
+    if parts.ext.len() > 0 {
+        path.push(".")
+        path.push(parts.ext)
+    }
+    path
+}
+
+test "split_path matches SplitPath vectors" {
+    let a = split_path("dir/file.mkv")
+    assert a.dir == "dir"
+    assert a.name == "file"
+    assert a.ext == "mkv"
+    let b = split_path("file.mkv")
+    assert b.dir == ""
+    assert b.name == "file"
+    assert b.ext == "mkv"
+    let c = split_path("dir/sub/my.movie.mkv")
+    assert c.dir == "dir/sub"
+    assert c.name == "my.movie"
+    assert c.ext == "mkv"
+    let d = split_path("dir/noext")
+    assert d.dir == "dir"
+    assert d.name == "noext"
+    assert d.ext == ""
+    let e = split_path("dir\\file.mkv")
+    assert e.dir == "dir"
+    assert e.name == "file"
+    assert e.ext == "mkv"
+    let f = split_path("dir\\sub\\my.movie.mkv")
+    assert f.dir == "dir\\sub"
+    assert f.name == "my.movie"
+    assert f.ext == "mkv"
+    let g = split_path("a\\b/c.mkv")
+    assert g.dir == "a\\b"
+    assert g.name == "c"
+    assert g.ext == "mkv"
+    let h = split_path("file.")
+    assert h.name == "file"
+    assert h.ext == "."
+    let i = split_path(".mkv")
+    assert i.name == ""
+    assert i.ext == "mkv"
+    let j = split_path("http://host/dir/file.mkv")
+    assert j.dir == "http://host/dir"
+    assert j.name == "file"
+    assert j.ext == "mkv"
+    let k = split_path("./file.mkv")
+    assert k.dir == "."
+    assert k.name == "file"
+    assert k.ext == "mkv"
+    let m = split_path("")
+    assert m.dir == ""
+    assert m.name == ""
+    assert m.ext == ""
+}
+
+test "delimiter and mkclean default output path" {
+    assert add_path_delimiter("") == ""
+    assert add_path_delimiter("dir") == "dir/"
+    assert add_path_delimiter("dir/") == "dir/"
+    assert add_path_delimiter("dir\\") == "dir\\"
+    assert mkclean_default_output_path("dir/file.mkv") == "dir/clean.file.mkv"
+    assert mkclean_default_output_path("file.mkv") == "clean.file.mkv"
+    assert mkclean_default_output_path("dir/noext") == "dir/clean.noext"
+    assert mkclean_default_output_path("noext") == "clean.noext"
+    assert mkclean_default_output_path("dir/sub/my.movie.mkv") == "dir/sub/clean.my.movie.mkv"
+    assert mkclean_default_output_path("dir\\file.mkv") == "dir/clean.file.mkv"
+    assert mkclean_default_output_path("./file.mkv") == "./clean.file.mkv"
+}
