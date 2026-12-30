@@ -70,6 +70,11 @@ install(EXPORT Ebml2 DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ebml2)
 add_executable("ebmltree" test/ebmltree.c)
 target_link_libraries("ebmltree" PUBLIC "ebml2" "corec")
 
+# Issue #10: lock vint, ID, void, CRC-32, and EBML head bytes.
+add_executable("ebml2_parity_test" test/ebml2_parity_test.c)
+target_link_libraries("ebml2_parity_test" PUBLIC "ebml2" "corec")
+add_test(NAME ebml2_parity_test COMMAND ebml2_parity_test)
+
 # TODO finish this
 # configure_file(legacy/ebml2_legacy_project.h.in legacy/ebml2_legacy_project.h)
 # set(LEGACY_LIBEBML_PUBLIC_HEADERS

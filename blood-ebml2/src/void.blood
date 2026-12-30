@@ -1,0 +1,33 @@
+/// Void padding. Data size uses the coded length of the full size, matching ebmlvoid.c.
+namespace ebml2.void
+
+pub fn void_data_size(full_size: i64) -> i64 {
+    let coded = ebml2.vint.coded_size_length(full_size, 0, true)
+    full_size - 1 - coded.to_i64()
+}
+
+pub fn void_set_full_size(mut doc: ebml2.element.Document, id: corec.node.NodeId, full_size: i64) -> bool {
+    let body = ebml2.element.Document.body(doc, id)
+    body.data_size = void_data_size(full_size)
+    body.value_is_set = true
+    body.need_size_update = false
+    body.is_finite = true
+    body.kind = ebml2.context.KIND_VOID
+    let ok = body.data_size >= 0
+    ebml2.element.Document.set_body(mut doc, id, move body)
+    ok
+}
+
+test "void full sizes follow 1 plus coded length of full" {
+    assert void_data_size(2) == 0
+    assert void_data_size(3) == 1
+    assert void_data_size(127) == 124
+    assert void_data_size(128) == 125
+    assert void_data_size(16383) == 16379
+    assert void_data_size(16384) == 16380
+    let doc = ebml2.element.Document.new()
+    let id = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VOID_ID, ebml2.context.KIND_VOID)
+    assert void_set_full_size(mut doc, id, 127) == true
+    assert ebml2.element.data_size(doc, id) == 124
+    assert void_set_full_size(mut doc, id, 1) == false
+}

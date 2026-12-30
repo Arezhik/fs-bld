@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "blood-corec",
+        "blood-ebml2",
+        "blood-mkclean",
+    ],
+}

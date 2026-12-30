@@ -1,0 +1,200 @@
+/// Render an element head and body. A later head write patches the size in place.
+namespace ebml2.render
+
+pub enum RenderError {
+    Invalid,
+    Write,
+}
+
+fn text_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(text.byte(i))
+        i = i + 1
+    }
+    out
+}
+
+fn payload_of(doc: ebml2.element.Document, id: corec.node.NodeId) -> Vec<u8> fails { RenderError, ebml2.scalar.ScalarError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind == ebml2.context.KIND_UINT {
+        return ebml2.scalar.encode_uint(body.uint_value)
+    }
+    if body.kind == ebml2.context.KIND_SINT || body.kind == ebml2.context.KIND_DATE {
+        return ebml2.scalar.encode_sint(body.sint_value)
+    }
+    if body.kind == ebml2.context.KIND_FLOAT {
+        return ebml2.scalar.encode_float_bits(body.float_bits, body.float_width)?
+    }
+    if body.kind == ebml2.context.KIND_STRING {
+        return text_bytes(body.text)
+    }
+    if body.kind == ebml2.context.KIND_BINARY || body.kind == ebml2.context.KIND_CRC {
+        return body.bytes.clone()
+    }
+    if body.kind == ebml2.context.KIND_VOID {
+        let zeros: Vec<u8> = []
+        let n: i64 = 0
+        while n < body.data_size {
+            zeros.push(0u8)
+            n = n + 1
+        }
+        return zeros
+    }
+    []
+}
+
+fn write_all(mut stream: corec.stream.MemStream, data: [u8]) -> () fails { RenderError } {
+    if data.len() == 0 {
+        return
+    }
+    let err = corec.stream.MemStream.write(mut stream, data)
+    if err != corec.error.ERR_NONE {
+        fail RenderError.Write
+    }
+}
+
+pub fn render_head(mut doc: ebml2.element.Document, id: corec.node.NodeId, mut stream: corec.stream.MemStream, keep_position: bool) -> u64 fails { RenderError, ebml2.vint.VintError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if !body.is_finite && body.size_length == 0 {
+        fail RenderError.Invalid
+    }
+    let width = if body.size_length == 0 {
+        ebml2.vint.coded_size_length(body.data_size, 0, body.is_finite)
+    } else {
+        body.size_length
+    }
+    let id_bytes = ebml2.vint.write_ebml_id(body.ebml_id)?
+    let size_value: u64 = if body.is_finite { body.data_size.to_u64() } else { 0 }
+    let size_bytes = ebml2.vint.write_coded_value_length(size_value, width, body.is_finite)?
+    let start = corec.stream.MemStream.tell(stream)
+    write_all(mut stream, id_bytes)?
+    let size_at = corec.stream.MemStream.tell(stream)
+    write_all(mut stream, size_bytes)?
+    if !keep_position {
+        let end = if body.is_finite { size_at + width.to_i64() + body.data_size } else { corec.error.INVALID_FILEPOS }
+        ebml2.element.force_position(mut doc, id, start, size_at, end)
+        ebml2.element.set_size_length(mut doc, id, width)
+    }
+    id_bytes.len() + size_bytes.len()
+}
+
+fn render_children(mut doc: ebml2.element.Document, id: corec.node.NodeId, mut stream: corec.stream.MemStream, with_default: bool) -> () fails { RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let cur = ebml2.element.first_child(doc, id)
+    while cur is .Some(child) {
+        let child_body = ebml2.element.Document.body(doc, child)
+        if !(child_body.is_default && !with_default) {
+            let _ = render(mut doc, child, mut stream, with_default, false)?
+        }
+        cur = ebml2.element.next_sibling(doc, child)
+    }
+}
+
+pub fn render(mut doc: ebml2.element.Document, id: corec.node.NodeId, mut stream: corec.stream.MemStream, with_default: bool, keep_position: bool) -> u64 fails { RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.is_default && !with_default {
+        fail RenderError.Invalid
+    }
+    if body.kind == ebml2.context.KIND_MASTER {
+        let _ = ebml2.master.update_size(mut doc, id, with_default)?
+    }
+    let head = render_head(mut doc, id, mut stream, keep_position)?
+    let fresh = ebml2.element.Document.body(doc, id)
+    if fresh.kind == ebml2.context.KIND_MASTER {
+        if fresh.has_checksum {
+            let kids = corec.stream.MemStream.new()
+            render_children(mut doc, id, mut kids, with_default)?
+            let raw = corec.stream.MemStream.as_slice(kids)
+            let sum = ebml2.crc.crc32(raw)
+            write_all(mut stream, ebml2.crc.crc_element_bytes(sum))?
+            write_all(mut stream, raw)?
+        } else {
+            render_children(mut doc, id, mut stream, with_default)?
+        }
+    } else {
+        write_all(mut stream, payload_of(doc, id)?)?
+    }
+    head + fresh.data_size.to_u64()
+}
+
+pub fn render_default_ebml_head() -> Vec<u8> fails { RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let doc = ebml2.element.Document.new()
+    let reg = ebml2.context.Registry.new()
+    let head = ebml2.element.Document.create(mut doc, ebml2.context.EBML_HEAD_ID, ebml2.context.KIND_MASTER)
+    ebml2.master.add_mandatory(mut doc, head, reg, ebml2.context.EBML_ANY_PROFILE)
+    let stream = corec.stream.MemStream.new()
+    let _ = render(mut doc, head, mut stream, true, false)?
+    corec.stream.MemStream.as_slice(stream)
+}
+
+fn expected_head() -> Vec<u8> {
+    let v: Vec<u8> = []
+    let bytes = [
+        0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0xA3u8,
+        0x42u8, 0x86u8, 0x81u8, 0x01u8,
+        0x42u8, 0xF7u8, 0x81u8, 0x01u8,
+        0x42u8, 0xF2u8, 0x81u8, 0x04u8,
+        0x42u8, 0xF3u8, 0x81u8, 0x08u8,
+        0x42u8, 0x82u8, 0x88u8, 0x6Du8, 0x61u8, 0x74u8, 0x72u8, 0x6Fu8, 0x73u8, 0x6Bu8, 0x61u8,
+        0x42u8, 0x87u8, 0x81u8, 0x01u8,
+        0x42u8, 0x85u8, 0x81u8, 0x01u8,
+    ]
+    for b in bytes {
+        v.push(b)
+    }
+    v
+}
+
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+test "default ebml head matches the coded layout" {
+    let got = render_default_ebml_head()?
+    assert eq_bytes(got, expected_head())
+}
+
+test "second render head patches the size in place" {
+    let doc = ebml2.element.Document.new()
+    let id = ebml2.element.Document.create(mut doc, 0x18538067u32, ebml2.context.KIND_MASTER)
+    ebml2.element.force_size(mut doc, id, 1)
+    ebml2.element.set_size_length(mut doc, id, 1)
+    let stream = corec.stream.MemStream.new()
+    let _ = render_head(mut doc, id, mut stream, false)?
+    write_all(mut stream, [0xAAu8])?
+    ebml2.element.force_size(mut doc, id, 2)
+    let _ = corec.stream.MemStream.seek(mut stream, 0, corec.stream.SeekOrigin.Set)
+    let _ = render_head(mut doc, id, mut stream, true)?
+    let out = corec.stream.MemStream.as_slice(stream)
+    assert out.len() == 6
+    assert out[4] == 0x82u8
+    assert out[5] == 0xAAu8
+}
+
+test "master checksum is the 6 byte crc of the children" {
+    let doc = ebml2.element.Document.new()
+    let master = ebml2.element.Document.create(mut doc, 0x18538067u32, ebml2.context.KIND_MASTER)
+    let child = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VERSION_ID, ebml2.context.KIND_UINT)
+    ebml2.scalar.set_uint(mut doc, child, 1)
+    let _ = ebml2.element.append_child(mut doc, master, child)
+    let _ = ebml2.master.use_checksum(mut doc, master, true)
+    let stream = corec.stream.MemStream.new()
+    let _ = render(mut doc, master, mut stream, true, false)?
+    let out = corec.stream.MemStream.as_slice(stream)
+    assert out[4] == 0x8Au8
+    assert out[5] == 0xBFu8
+    assert out[6] == 0x84u8
+    let child_bytes = [0x42u8, 0x86u8, 0x81u8, 0x01u8]
+    let sum = ebml2.crc.crc32(child_bytes)
+    assert out[7] == (sum & 0xFFu32).to_u8()
+    assert out[8] == ((sum >> 8) & 0xFFu32).to_u8()
+    assert out[9] == ((sum >> 16) & 0xFFu32).to_u8()
+    assert out[10] == ((sum >> 24) & 0xFFu32).to_u8()
+}

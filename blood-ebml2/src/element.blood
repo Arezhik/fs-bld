@@ -1,0 +1,219 @@
+/// Element positions, size, and the node tree that owns the children.
+namespace ebml2.element
+
+pub struct ElementBody {
+    ebml_id: u32,
+    kind: u8,
+    data_size: i64,
+    element_position: i64,
+    size_position: i64,
+    end_position: i64,
+    size_length: u8,
+    is_finite: bool,
+    is_default: bool,
+    value_is_set: bool,
+    need_size_update: bool,
+    has_checksum: bool,
+    uint_value: u64,
+    sint_value: i64,
+    float_bits: u64,
+    float_width: u8,
+    date_ns: i64,
+    text: str,
+    bytes: Vec<u8>,
+}
+
+pub struct Document {
+    tree: corec.node.NodeTree<u32>,
+    bodies: Vec<ElementBody>,
+}
+
+pub fn ElementBody.empty(ebml_id: u32, kind: u8) -> ElementBody {
+    ElementBody {
+        ebml_id: ebml_id,
+        kind: kind,
+        data_size: corec.error.INVALID_FILEPOS,
+        element_position: corec.error.INVALID_FILEPOS,
+        size_position: corec.error.INVALID_FILEPOS,
+        end_position: corec.error.INVALID_FILEPOS,
+        size_length: 0,
+        is_finite: true,
+        is_default: false,
+        value_is_set: false,
+        need_size_update: true,
+        has_checksum: false,
+        uint_value: 0,
+        sint_value: 0,
+        float_bits: 0,
+        float_width: 4,
+        date_ns: 0,
+        text: "",
+        bytes: [],
+    }
+}
+
+pub fn Document.new() -> Document {
+    Document { tree: corec.node.NodeTree.new(), bodies: [] }
+}
+
+fn ensure_body(mut doc: Document, index: u64, move body: ElementBody) {
+    while doc.bodies.len() <= index {
+        doc.bodies.push(ElementBody.empty(0, 0))
+    }
+    doc.bodies[index] = body
+}
+
+pub fn Document.create(mut doc: Document, ebml_id: u32, kind: u8) -> corec.node.NodeId {
+    let id = corec.node.NodeTree.create(mut doc.tree, kind.to_u32(), move kind.to_u32())
+    ensure_body(mut doc, id.index, move ElementBody.empty(ebml_id, kind))
+    id
+}
+
+pub fn Document.body(doc: Document, id: corec.node.NodeId) -> ElementBody {
+    doc.bodies[id.index].clone()
+}
+
+pub fn Document.set_body(mut doc: Document, id: corec.node.NodeId, move body: ElementBody) {
+    doc.bodies[id.index] = body
+}
+
+pub fn element_position(doc: Document, id: corec.node.NodeId) -> i64 {
+    doc.bodies[id.index].element_position
+}
+
+pub fn size_position(doc: Document, id: corec.node.NodeId) -> i64 {
+    doc.bodies[id.index].size_position
+}
+
+pub fn end_position(doc: Document, id: corec.node.NodeId) -> i64 {
+    doc.bodies[id.index].end_position
+}
+
+pub fn data_size(doc: Document, id: corec.node.NodeId) -> i64 {
+    doc.bodies[id.index].data_size
+}
+
+pub fn size_length(doc: Document, id: corec.node.NodeId) -> u8 {
+    doc.bodies[id.index].size_length
+}
+
+pub fn is_finite(doc: Document, id: corec.node.NodeId) -> bool {
+    doc.bodies[id.index].is_finite
+}
+
+pub fn is_default(doc: Document, id: corec.node.NodeId) -> bool {
+    doc.bodies[id.index].is_default
+}
+
+pub fn data_position(doc: Document, id: corec.node.NodeId) -> i64 {
+    let body = doc.bodies[id.index]
+    if body.size_position == corec.error.INVALID_FILEPOS {
+        return corec.error.INVALID_FILEPOS
+    }
+    if body.is_finite {
+        let width = ebml2.vint.coded_size_length(body.data_size, body.size_length, true)
+        body.size_position + width.to_i64()
+    } else if body.size_length == 0 {
+        corec.error.INVALID_FILEPOS
+    } else {
+        body.size_position + body.size_length.to_i64()
+    }
+}
+
+pub fn full_size(doc: Document, id: corec.node.NodeId, with_default: bool) -> i64 {
+    let body = doc.bodies[id.index]
+    if body.is_default && !with_default {
+        return corec.error.INVALID_FILEPOS
+    }
+    let id_len = ebml2.vint.id_length(body.ebml_id).to_i64()
+    let sz_len = ebml2.vint.coded_size_length(body.data_size, body.size_length, body.is_finite).to_i64()
+    body.data_size + id_len + sz_len
+}
+
+pub fn force_size(mut doc: Document, id: corec.node.NodeId, size: i64) {
+    doc.bodies[id.index].data_size = size
+    doc.bodies[id.index].need_size_update = false
+    doc.bodies[id.index].value_is_set = true
+    doc.bodies[id.index].is_finite = size != corec.error.INVALID_FILEPOS
+}
+
+pub fn force_position(mut doc: Document, id: corec.node.NodeId, element_at: i64, size_at: i64, end_at: i64) {
+    doc.bodies[id.index].element_position = element_at
+    doc.bodies[id.index].size_position = size_at
+    doc.bodies[id.index].end_position = end_at
+}
+
+pub fn force_context(mut doc: Document, id: corec.node.NodeId, ebml_id: u32, kind: u8) {
+    doc.bodies[id.index].ebml_id = ebml_id
+    doc.bodies[id.index].kind = kind
+}
+
+pub fn set_size_length(mut doc: Document, id: corec.node.NodeId, len: u8) {
+    doc.bodies[id.index].size_length = len
+}
+
+pub fn set_infinite(mut doc: Document, id: corec.node.NodeId) {
+    doc.bodies[id.index].is_finite = false
+    doc.bodies[id.index].data_size = corec.error.INVALID_FILEPOS
+}
+
+pub fn append_child(mut doc: Document, parent: corec.node.NodeId, child: corec.node.NodeId) -> i32 {
+    corec.node.NodeTree.set_parent(mut doc.tree, child, .Some(parent), .None)
+}
+
+pub fn first_child(doc: Document, parent: corec.node.NodeId) -> Option<corec.node.NodeId> {
+    corec.node.NodeTree.first_child(doc.tree, parent)
+}
+
+pub fn next_sibling(doc: Document, id: corec.node.NodeId) -> Option<corec.node.NodeId> {
+    corec.node.NodeTree.next_sibling(doc.tree, id)
+}
+
+pub fn clear_children(mut doc: Document, parent: corec.node.NodeId) {
+    corec.node.NodeTree.clear_children(mut doc.tree, parent)
+}
+
+test "full size adds id and coded size" {
+    let doc = Document.new()
+    let id = Document.create(mut doc, 0xECu32, ebml2.context.KIND_VOID)
+    force_size(mut doc, id, 0)
+    assert is_finite(doc, id)
+    assert full_size(doc, id, true) == 2
+}
+
+test "default element is omitted when defaults are off" {
+    let doc = Document.new()
+    let id = Document.create(mut doc, ebml2.context.EBML_VERSION_ID, ebml2.context.KIND_UINT)
+    force_size(mut doc, id, 1)
+    doc.bodies[id.index].is_default = true
+    assert is_default(doc, id)
+    assert full_size(doc, id, false) == corec.error.INVALID_FILEPOS
+    assert full_size(doc, id, true) == 4
+}
+
+test "data position uses the size width" {
+    let doc = Document.new()
+    let id = Document.create(mut doc, 0xECu32, ebml2.context.KIND_VOID)
+    force_size(mut doc, id, 4)
+    force_position(mut doc, id, 10, 11, 16)
+    assert element_position(doc, id) == 10
+    assert size_position(doc, id) == 11
+    assert data_position(doc, id) == 12
+    assert end_position(doc, id) == 16
+    set_infinite(mut doc, id)
+    assert is_finite(doc, id) == false
+    assert data_size(doc, id) == corec.error.INVALID_FILEPOS
+    assert data_position(doc, id) == corec.error.INVALID_FILEPOS
+    set_size_length(mut doc, id, 8)
+    assert data_position(doc, id) == 19
+}
+
+test "children follow the node tree" {
+    let doc = Document.new()
+    let parent = Document.create(mut doc, ebml2.context.EBML_HEAD_ID, ebml2.context.KIND_MASTER)
+    let child = Document.create(mut doc, ebml2.context.EBML_VOID_ID, ebml2.context.KIND_VOID)
+    assert append_child(mut doc, parent, child) == corec.error.ERR_NONE
+    assert first_child(doc, parent) == .Some(child)
+    force_context(mut doc, child, ebml2.context.EBML_CRC_ID, ebml2.context.KIND_CRC)
+    assert Document.body(doc, child).ebml_id == ebml2.context.EBML_CRC_ID
+}

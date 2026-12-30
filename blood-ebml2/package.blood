@@ -1,0 +1,6 @@
+Package {
+    name: "ebml2",
+    deps: [
+        Dep { name: "corec", source: .Path { path: "../blood-corec" } }
+    ],
+}
