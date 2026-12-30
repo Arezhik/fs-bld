@@ -606,12 +606,81 @@ fn store_scalar(mut doc: ebml2.element.Document, id: corec.node.NodeId, raw: [u8
     }
 }
 
+fn load_master_children(mut doc: ebml2.element.Document, id: corec.node.NodeId, buf: [u8], start: u64, limit: i64, reg: ebml2.context.Registry) fails { ebml2.parse.ParseError, ebml2.scalar.ScalarError } {
+    let pos = start
+    while pos < limit.to_u64() && pos < buf.len() {
+        let found_try: Option<ebml2.parse.FindResult> = try {
+            Option<ebml2.parse.FindResult>.Some(ebml2.parse.find_next_element(mut doc, buf, pos, limit, true, reg, false)?)
+        } catch {
+            ebml2.parse.ParseError.PastEof => .None,
+            ebml2.parse.ParseError.Invalid => .None,
+        }
+        if found_try is .None {
+            break
+        }
+        let found = match found_try {
+            .Some(hit) => hit,
+            .None => break,
+        }
+        if found.upper_levels > 0 || found.found is .None {
+            break
+        }
+        let child = match found.found {
+            .Some(c) => c,
+            .None => break,
+        }
+        add_child(mut doc, id, child)
+        let loaded = try {
+            load_value(mut doc, child, buf, reg)?
+            true
+        } catch {
+            ebml2.parse.ParseError.PastEof => false,
+            ebml2.parse.ParseError.Invalid => false,
+            ebml2.scalar.ScalarError.Invalid => false,
+            ebml2.scalar.ScalarError.PastEof => false,
+        }
+        if !loaded {
+            delete_node(mut doc, child)
+            break
+        }
+        let end = ebml2.element.end_position(doc, child)
+        if end <= pos.to_i64() {
+            break
+        }
+        pos = end.to_u64()
+    }
+}
+
 fn load_value(mut doc: ebml2.element.Document, id: corec.node.NodeId, buf: [u8], reg: ebml2.context.Registry) fails { ebml2.parse.ParseError, ebml2.scalar.ScalarError } {
     let body = ebml2.element.Document.body(doc, id)
+    let data_at = ebml2.element.data_position(doc, id)
+    if body.kind == ebml2.context.KIND_MASTER {
+        if data_at < 0 {
+            return
+        }
+        let limit = if body.is_finite {
+            if body.data_size < 0 {
+                return
+            }
+            if data_at.to_u64() > buf.len() {
+                fail ebml2.parse.ParseError.PastEof
+            }
+            let end = data_at + body.data_size
+            if end > buf.len().to_i64() { buf.len().to_i64() } else { end }
+        } else {
+            let end = ebml2.element.end_position(doc, id)
+            if end < 0 || end > buf.len().to_i64() {
+                buf.len().to_i64()
+            } else {
+                end
+            }
+        }
+        load_master_children(mut doc, id, buf, data_at.to_u64(), limit, reg)?
+        return
+    }
     if !body.is_finite {
         return
     }
-    let data_at = ebml2.element.data_position(doc, id)
     if data_at < 0 || body.data_size < 0 {
         return
     }
@@ -619,28 +688,6 @@ fn load_value(mut doc: ebml2.element.Document, id: corec.node.NodeId, buf: [u8],
     let n = body.data_size.to_u64()
     if start > buf.len() || n > buf.len() - start {
         fail ebml2.parse.ParseError.PastEof
-    }
-    if body.kind == ebml2.context.KIND_MASTER {
-        let limit = data_at + body.data_size
-        let pos = start
-        while pos < limit.to_u64() {
-            let found = ebml2.parse.find_next_element(mut doc, buf, pos, limit, true, reg)?
-            if found.upper_levels > 0 || found.found is .None {
-                break
-            }
-            let child = match found.found {
-                .Some(c) => c,
-                .None => break,
-            }
-            add_child(mut doc, id, child)
-            load_value(mut doc, child, buf, reg)?
-            let end = ebml2.element.end_position(doc, child)
-            if end <= pos.to_i64() {
-                break
-            }
-            pos = end.to_u64()
-        }
-        return
     }
     if body.kind == ebml2.context.KIND_VOID || body.kind == ebml2.context.KIND_DUMMY {
         return
@@ -1368,7 +1415,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     let reg = ebml2.context.Registry.new()
     matroska2.schema.register_matroska(mut reg)
     let doc = ebml2.element.Document.new()
-    let found = ebml2.parse.find_next_element(mut doc, data, 0, corec.error.INVALID_FILEPOS, false, reg)?
+    let found = ebml2.parse.find_next_element(mut doc, data, 0, corec.error.INVALID_FILEPOS, false, reg, false)?
     if found.found is .None {
         write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
         return RemuxOutput { code: -4, bytes: [] }
@@ -1451,7 +1498,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     let have_segment = false
     let pos = scan
     while pos < data.len() {
-        let next = ebml2.parse.find_next_element(mut doc, data, pos, corec.error.INVALID_FILEPOS, true, reg)?
+        let next = ebml2.parse.find_next_element(mut doc, data, pos, corec.error.INVALID_FILEPOS, true, reg, true)?
         if next.found is .None {
             break
         }
@@ -1491,7 +1538,19 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     let seg_limit = if seg_body.is_finite { seg_body.end_position } else { data.len().to_i64() }
     let cursor = ebml2.element.data_position(doc, segment).to_u64()
     while cursor < seg_limit.to_u64() && cursor < data.len() {
-        let next = ebml2.parse.find_next_element(mut doc, data, cursor, seg_limit, true, reg)?
+        let next_try: Option<ebml2.parse.FindResult> = try {
+            Option<ebml2.parse.FindResult>.Some(ebml2.parse.find_next_element(mut doc, data, cursor, seg_limit, true, reg, true)?)
+        } catch {
+            ebml2.parse.ParseError.PastEof => .None,
+            ebml2.parse.ParseError.Invalid => .None,
+        }
+        if next_try is .None {
+            break
+        }
+        let next = match next_try {
+            .Some(hit) => hit,
+            .None => break,
+        }
         if next.upper_levels > 0 || next.found is .None {
             break
         }
@@ -1502,7 +1561,18 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         show_progress(1, phases, ebml2.element.element_position(doc, elt), total_size, flags.quiet)?
         let eid = ebml2.element.Document.body(doc, elt).ebml_id
         if eid == matroska2.schema.INFO_ID || eid == matroska2.schema.TRACKS_ID || eid == matroska2.schema.CHAPTERS_ID || eid == matroska2.schema.TAGS_ID || eid == matroska2.schema.ATTACHMENTS_ID || eid == matroska2.schema.CLUSTER_ID || (eid == matroska2.schema.CUES_ID && flags.keep_cues) {
-            load_value(mut doc, elt, data, reg)?
+            let loaded = try {
+                load_value(mut doc, elt, data, reg)?
+                true
+            } catch {
+                ebml2.parse.ParseError.PastEof => false,
+                ebml2.parse.ParseError.Invalid => false,
+                ebml2.scalar.ScalarError.Invalid => false,
+                ebml2.scalar.ScalarError.PastEof => false,
+            }
+            if !loaded {
+                break
+            }
         }
         if eid == matroska2.schema.INFO_ID {
             info = .Some(elt)
@@ -1540,6 +1610,9 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         write_err("The source Segment has no Track Info section\r\n")?
         return RemuxOutput { code: -7, bytes: [] }
     }
+    if tracks is .None {
+        write_err("Warning: the source Segment has no Track Info section (can be a chapter file)\r\n")?
+    }
     let has_attachments = attachments is .Some(_)
     if tracks is .Some(track_id) {
         let cleaned = clean_tracks(mut doc, track_id, has_attachments, flags.quiet)?
@@ -1571,6 +1644,10 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     }
     reorder_info(mut doc, info_id)
     let _kept = reduce_size(mut doc, info_id, reg, profile, flags.quiet, flags.unsafe)?
+    let old_writing = child_text(doc, info_id, matroska2.schema.WRITING_APP_ID)
+    let new_writing = writing_app(child_text(doc, info_id, matroska2.schema.MUXING_APP_ID), old_writing.clone(), flags)
+    // Cite mkclean.c ~2218: new writing-app length minus the old length, plus 2.
+    let app_extra = new_writing.len().to_i64() - old_writing.len().to_i64() + 2
     apply_info_apps(mut doc, info_id, flags)?
     if tags is .Some(id) && !flags.unsafe {
         let _ = ebml2.master.use_checksum(mut doc, id, true)
@@ -1595,8 +1672,6 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     let cue_refs: Vec<CueRef> = []
     if clusters.len() > 1 && tracks is .Some(track_id) {
         cue_refs = generate_cues(mut doc, clusters.clone(), track_id, scale.to_i64(), total_size, 2, phases, flags.quiet)?
-    } else {
-        end_progress(2, phases, flags.quiet)?
     }
     let cues_id = cues_master(doc, cue_refs.clone())
     if tracks is .Some(track_id) {
@@ -1703,13 +1778,38 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     let prev_ts = INVALID_TS
     let i = 0
     while i < clusters.len() {
-        show_progress(phases, phases, ebml2.element.element_position(doc, clusters[i]), total_size, flags.quiet)?
+        // Write-phase progress uses the stream offset. Layout positions stay
+        // relative to the planned segment origin, which is short by the EBML
+        // head when the source segment size is unknown.
+        show_progress(phases, phases, corec.stream.MemStream.tell(stream), total_size, flags.quiet)?
         let bumped = bump_cluster_timestamp(mut doc, clusters[i], prev_ts)
         prev_ts = bumped.0
         render_to(mut doc, clusters[i], mut stream, false)?
         i = i + 1
     }
     end_progress(phases, phases, flags.quiet)?
+    let prev_extra = 0i64
+    let ci = 0
+    while ci < clusters.len() {
+        if find_id(doc, clusters[ci], matroska2.schema.PREV_SIZE_ID) is .Some(prev) {
+            let full = ebml2.element.full_size(doc, prev, false)
+            if full > 0 {
+                prev_extra = prev_extra + full
+            }
+        }
+        ci = ci + 1
+    }
+    // Cite mkclean.c:3307. Warn only when SegmentSize - ExtraSizeDiff - ExtraVoidSize
+    // exceeds the original segment. Print SegmentSize vs the original size.
+    let adjusted = segment_data_size - app_extra - prev_extra - extra
+    if !flags.quiet && original_segment_data >= 0 && adjusted > original_segment_data {
+        let bigger = "The segment written is bigger than the original ".clone()
+        bigger.push(i64_dec(segment_data_size))
+        bigger.push(" vs ")
+        bigger.push(i64_dec(original_segment_data))
+        bigger.push(" !\r\n")
+        write_err(bigger)?
+    }
     if !flags.quiet {
         let done = "Finished cleaning & optimizing \"".clone()
         done.push(dst_name)
@@ -1878,5 +1978,177 @@ test "hard link destination is refused and the source stays" {
         assert kept.len() == raw.len()
         assert kept[0] == 0x1Au8
         std.sys.Fs.remove("/tmp/blood-issue36-hl-src.mkv")?
+    }
+}
+
+fn hex_nibble(c: str) -> u8 {
+    let chars = "0123456789abcdef"
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i..i + 1] == c {
+            return i.to_u8()
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn hex_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        let hi = hex_nibble(text[i..i + 1]).to_u64()
+        let lo = hex_nibble(text[i + 1..i + 2]).to_u64()
+        out.push(((hi * 16) + lo).to_u8())
+        i = i + 2
+    }
+    out
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn bytes_has(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        let j: u64 = 0
+        let same = true
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+            j = j + 1
+        }
+        if same {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn edge_flags(quiet: bool) -> Phase1Flags {
+    Phase1Flags {
+        regression: true, quiet: quiet, live: false, unsafe: false, keep_cues: false,
+        remux_flag: false, optimize: false, unoptimize: false,
+    }
+}
+
+const VINT1_HEX: str = "1a45dfa3934282886d6174726f736b61428781024285810218538067c21549a966952ad7b1830f42404d80844c6176665741844c6176661654ae6b94ae92d7810173c581018381028686415f4f5055531f43b6758ae78100a3858100008011"
+const VINT8_HEX: str = "1a45dfa301000000000000134282886d6174726f736b61428781024285810218538067010000000000005e1549a96601000000000000152ad7b1830f42404d80844c6176665741844c6176661654ae6b0100000000000014ae92d7810173c581018381028686415f4f5055531f43b6750100000000000011e78100a301000000000000058100008011"
+const UNKNOWN_CLUSTER_HEX: str = "1a45dfa3934282886d6174726f736b61428781024285810218538067c21549a966952ad7b1830f42404d80844c6176665741844c6176661654ae6b94ae92d7810173c581018381028686415f4f5055531f43b675ffe78100a3858100008011"
+const UNKNOWN_SEG_CLUSTER8_HEX: str = "1a45dfa3934282886d6174726f736b6142878102428581021853806701ffffffffffffff1549a966952ad7b1830f42404d80844c6176665741844c6176661654ae6b94ae92d7810173c581018381028686415f4f5055531f43b67501ffffffffffffffe78100a3858100008011"
+const NO_TRACKS_HEX: str = "1a45dfa3934282886d6174726f736b614287810242858102185380679a1549a966952ad7b1830f42404d80844c6176665741844c617666"
+
+test "multi-byte sizes remux to one file and an unknown cluster stays unknown" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(true)
+        let known = transform(hex_bytes(VINT1_HEX), "out.mkv", flags)?
+        let wide = transform(hex_bytes(VINT8_HEX), "out.mkv", flags)?
+        let unknown = transform(hex_bytes(UNKNOWN_CLUSTER_HEX), "out.mkv", flags)?
+        assert known.code == 0
+        assert wide.code == 0
+        assert unknown.code == 0
+        assert bytes_eq(known.bytes, wide.bytes)
+        assert known.bytes.len() > 0
+        // C aborts while reading a 1-byte unknown cluster (libebml2 assert).
+        // Blood keeps the cluster and writes the minimal unknown marker 0xFF.
+        let marker: [u8] = [0x1Fu8, 0x43u8, 0xB6u8, 0x75u8, 0xFFu8]
+        assert bytes_has(unknown.bytes, marker)
+        assert unknown.bytes.len() == known.bytes.len()
+    }
+}
+
+test "unknown-size segment and cluster still remux" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(true)
+        let out = transform(hex_bytes(UNKNOWN_SEG_CLUSTER8_HEX), "out.mkv", flags)?
+        assert out.code == 0
+        assert out.bytes.len() > 0
+        // ReduceSize clears the size length. An infinite cluster then renders as 0xFF.
+        let marker: [u8] = [0x1Fu8, 0x43u8, 0xB6u8, 0x75u8, 0xFFu8]
+        assert bytes_has(out.bytes, marker)
+    }
+}
+
+test "unknown-size segment write progress uses the output offset" {
+    provide { std.sys.Stdio.Capture } {
+        let out = transform(hex_bytes(UNKNOWN_SEG_CLUSTER8_HEX), "out.mkv", edge_flags(false))?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Progress 3/3: 316%")
+        assert !err.contains("The segment written is bigger than the original")
+    }
+}
+
+test "missing tracks without clusters warns and keeps the output" {
+    provide { std.sys.Stdio.Capture } {
+        let out = transform(hex_bytes(NO_TRACKS_HEX), "chapter.mkv", edge_flags(false))?
+        assert out.code == 0
+        assert out.bytes.len() > 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Warning: the source Segment has no Track Info section (can be a chapter file)")
+        assert err.contains("The segment written is bigger than the original")
+        assert !err.contains("Progress 2/3:")
+    }
+}
+
+test "a cluster size past eof but inside the segment keeps complete children" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(true)
+        let whole = hex_bytes(VINT1_HEX)
+        let cut = whole.clone()
+        let i: u64 = 0
+        while i + 5 < cut.len() {
+            if cut[i] == 0x18u8 && cut[i + 1] == 0x53u8 && cut[i + 2] == 0x80u8 && cut[i + 3] == 0x67u8 {
+                cut[i + 4] = 0xD2u8
+            }
+            if cut[i] == 0x1Fu8 && cut[i + 1] == 0x43u8 && cut[i + 2] == 0xB6u8 && cut[i + 3] == 0x75u8 {
+                cut[i + 4] = 0x9Au8
+            }
+            i = i + 1
+        }
+        let known = transform(whole, "out.mkv", flags)?
+        let over = transform(cut, "out.mkv", flags)?
+        assert known.code == 0
+        assert over.code == 0
+        assert bytes_eq(known.bytes, over.bytes)
+    }
+}
+
+test "a cluster size past the segment is dropped" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(true)
+        let whole = hex_bytes(VINT1_HEX)
+        let cut = whole.clone()
+        let i: u64 = 0
+        while i + 5 < cut.len() {
+            if cut[i] == 0x1Fu8 && cut[i + 1] == 0x43u8 && cut[i + 2] == 0xB6u8 && cut[i + 3] == 0x75u8 {
+                cut[i + 4] = 0x9Au8
+                break
+            }
+            i = i + 1
+        }
+        let known = transform(whole, "out.mkv", flags)?
+        let over = transform(cut, "out.mkv", flags)?
+        assert known.code == 0
+        assert over.code == 0
+        assert over.bytes.len() < known.bytes.len()
+        assert !bytes_eq(known.bytes, over.bytes)
     }
 }

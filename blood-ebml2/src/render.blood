@@ -57,9 +57,8 @@ fn write_all(mut stream: corec.stream.MemStream, data: [u8]) -> () fails { Rende
 
 pub fn render_head(mut doc: ebml2.element.Document, id: corec.node.NodeId, mut stream: corec.stream.MemStream, keep_position: bool) -> u64 fails { RenderError, ebml2.vint.VintError } {
     let body = ebml2.element.Document.body(doc, id)
-    if !body.is_finite && body.size_length == 0 {
-        fail RenderError.Invalid
-    }
+    // Size length 0 means "minimal". An infinite element uses one 0xFF byte,
+    // matching EBML_CodedSizeLength(size, 0, false).
     let width = if body.size_length == 0 {
         ebml2.vint.coded_size_length(body.data_size, 0, body.is_finite)
     } else {
