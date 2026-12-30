@@ -1,0 +1,90 @@
+/// mkparts: split concatenated Matroska segments (Phase 0 skeleton).
+/// Matches original CLI flags; real EBML logic comes in later phases.
+namespace app
+
+/// CLI options matching the C mkparts tool.
+@derive(cli.Command)
+pub struct Mkparts {
+    @cli.Command(help: "split concatenated segments (always on, for compatibility)")
+    split: bool,
+    @cli.Command(short: "q", long: "quiet", help: "don't output progress and file info")
+    quiet: bool,
+    @cli.Command(long: "version", help: "show the version")
+    version: bool,
+    @cli.Command(positional: true, help: "Matroska source file")
+    src: Option<str>,
+}
+
+const VERSION: str = "0.1.0-blood"
+
+/// Print version banner.
+pub fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err("mkparts v$VERSION, Copyright (c) 2011-2020 Matroska Foundation\r\n")?
+}
+
+/// Print usage / help.
+pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_version()?
+    std.sys.Stdio.write_err("Usage: mkparts [options] <matroska_src>\r\n")?
+    std.sys.Stdio.write_err("Split a Matroska file with concatenated segments into separate files.\r\n")?
+    std.sys.Stdio.write_err("Options:\r\n")?
+    std.sys.Stdio.write_err("  Mode\r\n")?
+    std.sys.Stdio.write_err("    --split         split concatenated segments into separate files named <stem>.<n>.<ext>\r\n")?
+    std.sys.Stdio.write_err("                    (the only mode; always on, accepted for compatibility)\r\n")?
+    std.sys.Stdio.write_err("  Output\r\n")?
+    std.sys.Stdio.write_err("    --quiet         don't output progress and file info\r\n")?
+    std.sys.Stdio.write_err("  Other\r\n")?
+    std.sys.Stdio.write_err("    --version       show the version of mkparts\r\n")?
+    std.sys.Stdio.write_err("    -h, --help      show this screen\r\n")?
+    std.sys.Stdio.write_err("Examples:\r\n")?
+    std.sys.Stdio.write_err("  mkparts recording.mkv\r\n")?
+}
+
+/// Stub main path (real work in later phases).
+pub fn run(cmd: Mkparts) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if cmd.version || cmd.src is .None {
+        print_usage()?
+        if cmd.src is .None && !cmd.version { return }
+    }
+    if !cmd.quiet && cmd.src is .Some(s) {
+        std.sys.Stdio.write_err("Phase 0 stub: would process $s\r\n")?
+    }
+}
+
+/// Program entry.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        // Manual help detection (cli.Command may not auto-handle -h/--help the same way)
+        if args.contains("-h") || args.contains("--help") {
+            print_usage()?
+            return 0
+        }
+        let cmd = cli.parse<Mkparts>(args)?
+        run(cmd)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        u => cli.report(u),
+    }
+}
+
+test "parses quiet and src" {
+    let parsed = cli.parse<Mkparts>(["--quiet", "file.mkv"])?
+    assert parsed.quiet == true
+    assert parsed.src is .Some(s) && s == "file.mkv"
+}
+
+test "version flag" {
+    let parsed = cli.parse<Mkparts>(["--version"])?
+    assert parsed.version == true
+}
+
+test "usage prints" {
+    provide { std.sys.Stdio.Capture } {
+        print_usage()?
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("Usage: mkparts")
+        assert out.contains("--quiet")
+    }
+}
