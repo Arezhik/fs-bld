@@ -1,0 +1,30 @@
+name: Blood tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-test.yml'
+  pull_request:
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-test.yml'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Run Blood tests
+        working-directory: blood
+        run: blood test
