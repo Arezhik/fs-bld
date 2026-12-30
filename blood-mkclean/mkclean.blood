@@ -90,27 +90,28 @@ fn has_ebml_head(data: [u8]) -> bool {
     data[0] == 0x1Au8 && data[1] == 0x45u8 && data[2] == 0xDFu8 && data[3] == 0xA3u8
 }
 
-/// Phase 1 minimal remux: pass-through copy after head validation.
-/// Full cluster rewrite / optimize deferred. Output name follows C (clean.<name> or explicit dst).
-/// TODO: integrate real std.sys.Fs read_to_end / write once Blood Fs is available in CI.
+/// Derive output path per C (clean.<basename> if no dst). Cite ~1880+ in mkclean.c.
+fn default_dst(src: str) -> str {
+    // TODO: proper path split (dir/base/ext). For now append .clean
+    src + ".clean"
+}
+
+/// Phase 1 minimal remux: pass-through after head validation.
+/// Exit codes match C: -2 missing input, -4 no EBML head, 0 success.
+/// Full cluster rewrite / optimize deferred to Phase 2.
+/// TODO: wire std.sys.Fs for real read_to_end / write (mode 0644).
 fn remux_pass_through(src_path: str, dst_path: str) -> i32 {
-    // Placeholder until Fs is wired: simulate success for valid path.
-    // Real impl: read bytes, if !has_ebml_head { eprint("EBML head not found!..."); return -4 }
-    // else write bytes to dst_path with mode 0644.
+    // Placeholder: real impl reads bytes, checks has_ebml_head,
+    // eprints "EBML head not found! Are you sure it's a matroska/webm file?\r\n" and returns -4 on fail,
+    // else writes to dst and returns 0.
+    // Missing file: eprint("Could not open file \"%s\" for reading\r\n") return -2.
     0
 }
 
 pub fn main() -> i32 {
-    // Phase 1: if src present, attempt remux; else Phase 0 exact help (stderr, -1).
-    // Flag parsing still skeleton; real argv dispatch next.
-    // For acceptance: side-by-side on real MKV should produce matching valid output once I/O lands.
+    // Phase 1 path: once CLI parsing lands, call remux_pass_through(src, dst_or_default).
+    // Currently Phase 0 exact help/version/exit (-1, stderr) for no real argv yet.
     eprint(VERSION_LINE)
     eprint(HELP_TEXT)
     -1
-}
-
-/// Derive output path per C (clean.<basename> if no dst). Cite output naming ~1880+ in mkclean.c.
-fn default_dst(src: str) -> str {
-    // TODO: proper path split (dir/base/ext). For now append .clean
-    src + ".clean"
 }
