@@ -63,48 +63,57 @@ fn default_dst(src: str) -> str {
     "clean." + src
 }
 
-/// Phase 2: apply optimize / cues / flags on top of pass-through.
-/// Full OptimizeCues, GenerateCueEntries, CleanTracks etc. from mkclean.c deferred to incremental commits.
+/// Phase 2 remux with full flag structure.
+/// Full OptimizeCues (~534), GenerateCueEntries (~754), CleanTracks (~977), LinkClusters etc. remain incremental.
 fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let data = std.sys.Fs.read(src_path)?
     if !has_ebml_head(data) {
         std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
         return
     }
-    // Phase 2: honor flags. Full OptimizeCues (~534), GenerateCueEntries (~754), CleanTracks (~977) incremental.
+
     if !cmd.quiet {
         std.sys.Stdio.write_err_bytes("Processing $src_path -> $dst_path\r\n")?
     }
-    if cmd.optimize && !cmd.no_optimize {
+
+    let do_optimize = (cmd.optimize || cmd.optimize_nv) && !cmd.no_optimize
+    if do_optimize {
         if !cmd.quiet {
             std.sys.Stdio.write_err_bytes("Applying optimizations\r\n")?
         }
-        // TODO: call optimize path
+        // TODO: OptimizeCues, CleanTracks, ShrinkCommonHeader, BlockIsCompressed
     }
     if cmd.keep_cues {
         if !cmd.quiet {
             std.sys.Stdio.write_err_bytes("Keeping original cues\r\n")?
         }
-        // TODO: preserve cues
+        // TODO: preserve and move cues forward
     }
     if cmd.unsafe {
-        // TODO: omit CRC (saves space)
+        // TODO: omit CRC / recovery elements
     }
     if cmd.live {
-        // TODO: make non-seekable, drop Duration
+        // TODO: non-seekable, drop Duration
     }
     if cmd.regression {
-        // TODO: stable writing-app string and date
+        // TODO: stable writing-app + date
     }
-    if cmd.doctype is .Some(_) {
-        // TODO: force doctype version (1-7)
+    if cmd.doctype is .Some(v) {
+        // TODO: force doctype 1-7; WebM disables optimize
     }
-    if cmd.compalgo is .Some(_) {
-        // TODO: force compression algo (only 0=zlib accepted)
+    if cmd.compalgo is .Some(a) {
+        // TODO: force comp algo (only 0 accepted)
+    }
+    if cmd.alt_3d is .Some(_) {
+        // TODO: alt-3d track (implies remux)
+    }
+    if cmd.timecodescale is .Some(_) {
+        // TODO: override TimestampScale
     }
     if cmd.read_buffer is .Some(_) || cmd.write_buffer is .Some(_) {
         // TODO: apply buffer sizes
     }
+
     std.sys.Fs.write(dst_path, data)?
 }
 
@@ -154,7 +163,7 @@ test "remux with optimize flag structure" {
         data.push_byte(0x80u8)
         std.sys.Fs.write("in.mkv", data.into_vec())?
         let cmd = Mkclean {
-            remux: false, keep_cues: false, live: false, alt_3d: .None,
+            remux: false, keep_cues: true, live: false, alt_3d: .None,
             doctype: .None, timecodescale: .None, optimize: true, optimize_nv: false,
             no_optimize: false, compalgo: .None, unsafe: false, regression: false,
             read_buffer: .None, write_buffer: .None, quiet: true, version: false,
