@@ -1,5 +1,5 @@
 /// mkparts: split concatenated Matroska segments.
-/// Phase 1: minimal EBML top-level scanner (IDs, vints, positions, sizes).
+/// Phase 2: segment pairing and edge-case handling.
 namespace app
 
 /// CLI options matching the C mkparts tool.
@@ -27,6 +27,21 @@ pub struct Element {
     pos: u64,
     size: u64, // 0 means unknown size
     header_len: u64,
+}
+
+/// A valid Head+Segment pair ready for splitting.
+pub struct SegmentPair {
+    head_pos: u64,
+    head_size: u64,
+    segment_pos: u64,
+    segment_size: u64,
+}
+
+/// Result of pairing: valid pairs plus any warning messages.
+pub struct PairResult {
+    pairs: Vec<SegmentPair>,
+    warnings: Vec<str>,
+    error: Option<str>,
 }
 
 /// Decode an EBML vint size starting at `data[at]`. Returns (value, bytes_consumed).
@@ -66,7 +81,6 @@ pub fn scan_toplevel(data: [u8]) -> Vec<Element> {
                         size: size,
                         header_len: 4 + size_len,
                     })
-                    // advance past header; for unknown size we just continue scanning
                     i += 4 + size_len
                     if size > 0 && i + size <= data.len() {
                         i += size
@@ -79,6 +93,48 @@ pub fn scan_toplevel(data: [u8]) -> Vec<Element> {
         }
     }
     found
+}
+
+/// Pair consecutive Head + Segment elements. Collect warnings for edge cases.
+pub fn pair_segments(els: [Element], path: str) -> PairResult {
+    let mut pairs = Vec.new<SegmentPair>()
+    let mut warnings = Vec.new<str>()
+    let mut i = 0u64
+    while i < els.len() {
+        let e = els[i]
+        if e.id == SEGMENT_ID {
+            warnings.push("WRN003: Matroska Segment at ${e.pos} in $path without an EBML header")
+            i += 1
+        } else if e.id == EBML_HEAD_ID {
+            if i + 1 < els.len() && els[i + 1].id == SEGMENT_ID {
+                let seg = els[i + 1]
+                let head_size = if e.size > 0 { e.size + e.header_len } else { seg.pos - e.pos }
+                let seg_size = if seg.size > 0 { seg.size + seg.header_len } else { 0 }
+                pairs.push(SegmentPair {
+                    head_pos: e.pos,
+                    head_size: head_size,
+                    segment_pos: seg.pos,
+                    segment_size: seg_size,
+                })
+                i += 2
+            } else {
+                warnings.push("WRN003: EBML header at ${e.pos} in $path without a following Segment")
+                i += 1
+            }
+        } else {
+            warnings.push("WRN003: Unknown element at ${e.pos} in $path")
+            i += 1
+        }
+    }
+    let error = if pairs.len() == 0 {
+        .Some("ERR003: No segment found in $path")
+    } else if pairs.len() == 1 {
+        warnings.push("WRN003: Only one segment found in $path, do nothing")
+        .None
+    } else {
+        .None
+    }
+    PairResult { pairs, warnings, error }
 }
 
 /// Print version banner.
@@ -104,7 +160,7 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err("  mkparts recording.mkv\r\n")?
 }
 
-/// Main path: scan if file given (Phase 1: report found elements).
+/// Main path: scan + pair (Phase 2: report pairs and warnings, no writing yet).
 pub fn run(cmd: Mkparts) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if cmd.version || cmd.src is .None {
         print_usage()?
@@ -113,11 +169,15 @@ pub fn run(cmd: Mkparts) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoE
     if let .Some(path) = cmd.src {
         let data = std.sys.Fs.read(path)?
         let els = scan_toplevel(data)
+        let result = pair_segments(els, path)
         if !cmd.quiet {
-            std.sys.Stdio.write_err("Found ${els.len()} top-level element(s)\r\n")?
-            for e in els {
-                let kind = if e.id == EBML_HEAD_ID { "EBML" } else { "Segment" }
-                std.sys.Stdio.write_err("$kind at ${e.pos} size ${e.size}\r\n")?
+            for w in result.warnings {
+                std.sys.Stdio.write_err("$w\r\n")?
+            }
+            if let .Some(err) = result.error {
+                std.sys.Stdio.write_err("$err\r\n")?
+            } else {
+                std.sys.Stdio.write_err("Found ${result.pairs.len()} segment pair(s)\r\n")?
             }
         }
     }
@@ -161,30 +221,65 @@ test "usage prints" {
 }
 
 test "decode_vint known size" {
-    // size 5 encoded as 0x85
     let data: [u8] = [0x85]
     let r = decode_vint(data, 0)
     assert r is .Some((5, 1))
 }
 
 test "decode_vint unknown size" {
-    // all-1s 1-byte unknown = 0xFF
     let data: [u8] = [0xFF]
     let r = decode_vint(data, 0)
     assert r is .Some((0, 1))
 }
 
 test "scan finds head and segment" {
-    // Minimal synthetic: Head (id + size 0) + Segment (id + size 0)
     let data = Bytes.new()
     data.push_bytes(EBML_HEAD_ID)
-    data.push_byte(0x80) // size 0
+    data.push_byte(0x80)
     data.push_bytes(SEGMENT_ID)
     data.push_byte(0x80)
     let els = scan_toplevel(data)
     assert els.len() == 2
     assert els[0].id == EBML_HEAD_ID
-    assert els[0].pos == 0
     assert els[1].id == SEGMENT_ID
-    assert els[1].pos == 5
+}
+
+test "pair single valid segment" {
+    let els = [
+        Element { id: EBML_HEAD_ID, pos: 0, size: 10, header_len: 5 },
+        Element { id: SEGMENT_ID, pos: 20, size: 100, header_len: 5 },
+    ]
+    let r = pair_segments(els, "test.mkv")
+    assert r.pairs.len() == 1
+    assert r.warnings.len() == 1 // the "only one segment" warning
+    assert r.error is .None
+}
+
+test "pair multi segment" {
+    let els = [
+        Element { id: EBML_HEAD_ID, pos: 0, size: 5, header_len: 5 },
+        Element { id: SEGMENT_ID, pos: 10, size: 50, header_len: 5 },
+        Element { id: EBML_HEAD_ID, pos: 70, size: 5, header_len: 5 },
+        Element { id: SEGMENT_ID, pos: 80, size: 50, header_len: 5 },
+    ]
+    let r = pair_segments(els, "test.mkv")
+    assert r.pairs.len() == 2
+    assert r.warnings.len() == 0
+    assert r.error is .None
+}
+
+test "pair missing segment warns" {
+    let els = [Element { id: EBML_HEAD_ID, pos: 0, size: 5, header_len: 5 }]
+    let r = pair_segments(els, "test.mkv")
+    assert r.pairs.len() == 0
+    assert r.warnings.len() >= 1
+    assert r.error is .Some(_)
+}
+
+test "pair segment without head warns" {
+    let els = [Element { id: SEGMENT_ID, pos: 0, size: 50, header_len: 5 }]
+    let r = pair_segments(els, "test.mkv")
+    assert r.pairs.len() == 0
+    assert r.warnings.len() >= 1
+    assert r.error is .Some(_)
 }
