@@ -1,0 +1,990 @@
+/// EBML head check and level-1 Segment reader. Cite: CheckMatroskaHead in mkclean.c.
+/// Cluster bodies stay as offset/size references. The caller slices the file.
+/// Refs #46.
+namespace matroska2.segment
+
+pub enum HeadError {
+    NotEbml,
+    Truncated,
+    Invalid,
+    BadReadVersion,
+    BadMaxIdLength,
+    BadMaxSizeLength,
+    BadDocType,
+    BadDocTypeReadVersion,
+    NoSegment,
+}
+
+pub struct HeadInfo {
+    doc_type: str,
+    doc_type_version: u64,
+    doc_type_read_version: u64,
+    ebml_version: u64,
+    ebml_read_version: u64,
+    max_id_length: u64,
+    max_size_length: u64,
+    profile: u32,
+    head_offset: u64,
+    head_data_offset: u64,
+    head_size: i64,
+    head_end: u64,
+    segment_offset: u64,
+    segment_data_offset: u64,
+    segment_size: i64,
+    segment_unknown_size: bool,
+    segment_end: u64,
+}
+
+pub struct Level1Elt {
+    ebml_id: u32,
+    name: str,
+    offset: u64,
+    data_offset: u64,
+    size: i64,
+    unknown_size: bool,
+    end_offset: u64,
+    kind: u8,
+}
+
+pub struct SegmentLayout {
+    head: HeadInfo,
+    children: Vec<Level1Elt>,
+}
+
+struct RawEl {
+    id: u32,
+    offset: u64,
+    data_offset: u64,
+    size: u64,
+    unknown: bool,
+}
+
+fn marker_len(b: u8) -> u8 {
+    if (b & 0x80u8) != 0u8 { 1u8 }
+    else if (b & 0x40u8) != 0u8 { 2u8 }
+    else if (b & 0x20u8) != 0u8 { 3u8 }
+    else if (b & 0x10u8) != 0u8 { 4u8 }
+    else if (b & 0x08u8) != 0u8 { 5u8 }
+    else if (b & 0x04u8) != 0u8 { 6u8 }
+    else if (b & 0x02u8) != 0u8 { 7u8 }
+    else if (b & 0x01u8) != 0u8 { 8u8 }
+    else { 0u8 }
+}
+
+fn read_raw(data: [u8], pos: u64, max_id: u64, max_size: u64) -> RawEl fails { HeadError } {
+    if pos >= data.len() {
+        fail HeadError.Truncated
+    }
+    let id_len = marker_len(data[pos])
+    if id_len == 0u8 || id_len.to_u64() > max_id {
+        fail HeadError.Invalid
+    }
+    if pos + id_len.to_u64() > data.len() {
+        fail HeadError.Truncated
+    }
+    if ebml2.vint.read_ebml_id_opt(data, pos) is .None {
+        fail HeadError.Invalid
+    }
+    let (ebml_id, id_width) = match ebml2.vint.read_ebml_id_opt(data, pos) {
+        .Some(pair) => pair,
+        .None => (0u32, 0u8),
+    }
+    let size_pos = pos + id_width.to_u64()
+    if size_pos >= data.len() {
+        fail HeadError.Truncated
+    }
+    let sz_len = marker_len(data[size_pos])
+    if sz_len == 0u8 || sz_len.to_u64() > max_size {
+        fail HeadError.Invalid
+    }
+    if size_pos + sz_len.to_u64() > data.len() {
+        fail HeadError.Truncated
+    }
+    if ebml2.vint.read_coded_size_opt(data, size_pos) is .None {
+        fail HeadError.Invalid
+    }
+    let coded = match ebml2.vint.read_coded_size_opt(data, size_pos) {
+        .Some(c) => c,
+        .None => fail HeadError.Invalid,
+    }
+    RawEl {
+        id: ebml_id,
+        offset: pos,
+        data_offset: size_pos + coded.width.to_u64(),
+        size: coded.value,
+        unknown: coded.is_unknown,
+    }
+}
+
+fn read_uint_body(data: [u8], start: u64, size: u64) -> u64 fails { HeadError } {
+    if size > 8 {
+        fail HeadError.Invalid
+    }
+    if start + size > data.len() {
+        fail HeadError.Truncated
+    }
+    let v = 0u64
+    let i = 0u64
+    while i < size {
+        v = v * 256 + data[start + i].to_u64()
+        i = i + 1
+    }
+    v
+}
+
+fn eq_bytes(data: [u8], start: u64, size: u64, expect: [u8]) -> bool {
+    if size != expect.len() {
+        return false
+    }
+    if start + size > data.len() {
+        return false
+    }
+    let i = 0
+    while i < size {
+        if data[start + i] != expect[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn matroska_bytes() -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push(0x6Du8)
+    v.push(0x61u8)
+    v.push(0x74u8)
+    v.push(0x72u8)
+    v.push(0x6Fu8)
+    v.push(0x73u8)
+    v.push(0x6Bu8)
+    v.push(0x61u8)
+    v
+}
+
+fn webm_bytes() -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push(0x77u8)
+    v.push(0x65u8)
+    v.push(0x62u8)
+    v.push(0x6Du8)
+    v
+}
+
+fn is_upper_level(cat: matroska2.schema.Catalog, self_id: u32, id: u32) -> bool {
+    if ebml2.context.is_global(id) {
+        return false
+    }
+    if matroska2.schema.Catalog.is_child_of(cat, self_id, id) {
+        return false
+    }
+    if matroska2.schema.Catalog.is_child_of(cat, matroska2.schema.SEGMENT_ID, id) {
+        return true
+    }
+    if self_id != matroska2.schema.CLUSTER_ID && matroska2.schema.Catalog.is_child_of(cat, matroska2.schema.CLUSTER_ID, id) {
+        return true
+    }
+    false
+}
+
+fn child_end(data: [u8], raw: RawEl, limit: u64, cat: matroska2.schema.Catalog, max_id: u64, max_size: u64) -> u64 fails { HeadError } {
+    if raw.unknown {
+        let kind = matroska2.schema.Catalog.kind(cat, raw.id)
+        if kind != ebml2.context.KIND_MASTER {
+            fail HeadError.Invalid
+        }
+        return discover_end(data, raw.data_offset, limit, cat, raw.id, max_id, max_size)?
+    }
+    if raw.data_offset > data.len() || raw.size > data.len() - raw.data_offset {
+        fail HeadError.Truncated
+    }
+    let end = raw.data_offset + raw.size
+    if end > limit {
+        fail HeadError.Invalid
+    }
+    end
+}
+
+fn discover_end(data: [u8], content_pos: u64, limit: u64, cat: matroska2.schema.Catalog, self_id: u32, max_id: u64, max_size: u64) -> u64 fails { HeadError } {
+    let pos = content_pos
+    while pos < limit {
+        if pos >= data.len() {
+            return pos
+        }
+        let raw = read_raw(data, pos, max_id, max_size)?
+        if is_upper_level(cat, self_id, raw.id) {
+            return raw.offset
+        }
+        let end = child_end(data, raw, limit, cat, max_id, max_size)?
+        if end <= pos {
+            fail HeadError.Invalid
+        }
+        pos = end
+    }
+    pos
+}
+
+fn bounded_end(data: [u8], raw: RawEl, limit: u64) -> u64 fails { HeadError } {
+    if raw.unknown {
+        fail HeadError.Invalid
+    }
+    if raw.data_offset > data.len() || raw.size > data.len() - raw.data_offset {
+        fail HeadError.Truncated
+    }
+    let end = raw.data_offset + raw.size
+    if end > limit {
+        fail HeadError.Invalid
+    }
+    end
+}
+
+struct HeadFields {
+    has_ebml_version: bool,
+    ebml_version: u64,
+    has_read_version: bool,
+    read_version: u64,
+    has_max_id: bool,
+    max_id: u64,
+    has_max_size: bool,
+    max_size: u64,
+    has_doctype: bool,
+    doc_type: str,
+    has_doc_version: bool,
+    doc_version: u64,
+    has_doc_read: bool,
+    doc_read: u64,
+}
+
+fn empty_fields() -> HeadFields {
+    HeadFields {
+        has_ebml_version: false,
+        ebml_version: 1,
+        has_read_version: false,
+        read_version: 1,
+        has_max_id: false,
+        max_id: 4,
+        has_max_size: false,
+        max_size: 8,
+        has_doctype: false,
+        doc_type: "matroska",
+        has_doc_version: false,
+        doc_version: 1,
+        has_doc_read: false,
+        doc_read: 1,
+    }
+}
+
+fn take_head_child(mut fields: HeadFields, data: [u8], id: u32, data_offset: u64, size: u64, unknown: bool) fails { HeadError } {
+    if unknown {
+        fail HeadError.Invalid
+    }
+    if id == ebml2.context.EBML_VERSION_ID {
+        fields.has_ebml_version = true
+        fields.ebml_version = read_uint_body(data, data_offset, size)?
+    } else if id == ebml2.context.EBML_READ_VERSION_ID {
+        fields.has_read_version = true
+        fields.read_version = read_uint_body(data, data_offset, size)?
+    } else if id == ebml2.context.EBML_MAX_ID_LENGTH_ID {
+        fields.has_max_id = true
+        fields.max_id = read_uint_body(data, data_offset, size)?
+    } else if id == ebml2.context.EBML_MAX_SIZE_LENGTH_ID {
+        fields.has_max_size = true
+        fields.max_size = read_uint_body(data, data_offset, size)?
+    } else if id == ebml2.context.EBML_DOCTYPE_ID {
+        fields.has_doctype = true
+        if eq_bytes(data, data_offset, size, matroska_bytes()) {
+            fields.doc_type = "matroska"
+        } else if eq_bytes(data, data_offset, size, webm_bytes()) {
+            fields.doc_type = "webm"
+        } else {
+            fail HeadError.BadDocType
+        }
+    } else if id == ebml2.context.EBML_DOCTYPE_VERSION_ID {
+        fields.has_doc_version = true
+        fields.doc_version = read_uint_body(data, data_offset, size)?
+    } else if id == ebml2.context.EBML_DOCTYPE_READ_VERSION_ID {
+        fields.has_doc_read = true
+        fields.doc_read = read_uint_body(data, data_offset, size)?
+    }
+}
+
+fn validate_fields(fields: HeadFields) fails { HeadError } {
+    let read_version = if fields.has_read_version { fields.read_version } else { 1 }
+    let max_id = if fields.has_max_id { fields.max_id } else { 4 }
+    let max_size = if fields.has_max_size { fields.max_size } else { 8 }
+    let doc_type = fields.doc_type
+    let doc_read = if fields.has_doc_read { fields.doc_read } else { 1 }
+    if read_version > matroska2.schema.EBML_MAX_VERSION {
+        fail HeadError.BadReadVersion
+    }
+    if max_id > matroska2.schema.EBML_MAX_ID_LENGTH {
+        fail HeadError.BadMaxIdLength
+    }
+    if max_size > matroska2.schema.EBML_MAX_SIZE_LENGTH {
+        fail HeadError.BadMaxSizeLength
+    }
+    if doc_type != "matroska" && doc_type != "webm" {
+        fail HeadError.BadDocType
+    }
+    let doc_read_max = if doc_type == "webm" {
+        matroska2.schema.WEBM_MAX_DOCTYPE_READ_VERSION
+    } else {
+        matroska2.schema.MATROSKA_MAX_DOCTYPE_READ_VERSION
+    }
+    if doc_read > doc_read_max {
+        fail HeadError.BadDocTypeReadVersion
+    }
+}
+
+fn read_head_fields(data: [u8], body: u64, limit: u64, max_id: u64, max_size: u64) -> (HeadFields, u64) fails { HeadError } {
+    let fields = empty_fields()
+    let pos = body
+    while pos < limit {
+        let raw = read_raw(data, pos, max_id, max_size)?
+        if raw.id == matroska2.schema.SEGMENT_ID {
+            return (fields, raw.offset)
+        }
+        let child_id = raw.id
+        let child_data = raw.data_offset
+        let child_size = raw.size
+        let child_unknown = raw.unknown
+        let end = bounded_end(data, raw, limit)?
+        take_head_child(mut fields, data, child_id, child_data, child_size, child_unknown)?
+        if end <= pos {
+            fail HeadError.Invalid
+        }
+        pos = end
+    }
+    (fields, pos)
+}
+
+fn finish_head(fields: HeadFields, head: RawEl, head_end: u64, segment: RawEl, data_len: u64) -> HeadInfo fails { HeadError } {
+    let ebml_version = if fields.has_ebml_version { fields.ebml_version } else { 1 }
+    let read_version = if fields.has_read_version { fields.read_version } else { 1 }
+    let max_id = if fields.has_max_id { fields.max_id } else { 4 }
+    let max_size = if fields.has_max_size { fields.max_size } else { 8 }
+    let doc_version = if fields.has_doc_version { fields.doc_version } else { 1 }
+    let doc_read = if fields.has_doc_read { fields.doc_read } else { 1 }
+    if read_version > matroska2.schema.EBML_MAX_VERSION {
+        fail HeadError.BadReadVersion
+    }
+    if max_id > matroska2.schema.EBML_MAX_ID_LENGTH {
+        fail HeadError.BadMaxIdLength
+    }
+    if max_size > matroska2.schema.EBML_MAX_SIZE_LENGTH {
+        fail HeadError.BadMaxSizeLength
+    }
+    if fields.doc_type != "matroska" && fields.doc_type != "webm" {
+        fail HeadError.BadDocType
+    }
+    let doc_read_max = if fields.doc_type == "webm" {
+        matroska2.schema.WEBM_MAX_DOCTYPE_READ_VERSION
+    } else {
+        matroska2.schema.MATROSKA_MAX_DOCTYPE_READ_VERSION
+    }
+    if doc_read > doc_read_max {
+        fail HeadError.BadDocTypeReadVersion
+    }
+    let seg_end = if segment.unknown {
+        data_len
+    } else if segment.data_offset > data_len || segment.size > data_len - segment.data_offset {
+        data_len
+    } else {
+        segment.data_offset + segment.size
+    }
+    let seg_size: i64 = if segment.unknown { -1 } else { segment.size.to_i64() }
+    let head_size: i64 = if head.unknown { -1 } else { head.size.to_i64() }
+    HeadInfo {
+        doc_type: fields.doc_type.clone(),
+        doc_type_version: doc_version,
+        doc_type_read_version: doc_read,
+        ebml_version: ebml_version,
+        ebml_read_version: read_version,
+        max_id_length: max_id,
+        max_size_length: max_size,
+        profile: matroska2.schema.profile_from_doctype(fields.doc_type, doc_version),
+        head_offset: head.offset,
+        head_data_offset: head.data_offset,
+        head_size: head_size,
+        head_end: head_end,
+        segment_offset: segment.offset,
+        segment_data_offset: segment.data_offset,
+        segment_size: seg_size,
+        segment_unknown_size: segment.unknown,
+        segment_end: seg_end,
+    }
+}
+
+fn find_segment(data: [u8], pos0: u64, max_id: u64, max_size: u64) -> RawEl fails { HeadError } {
+    let pos = pos0
+    while pos < data.len() {
+        let raw = read_raw(data, pos, max_id, max_size)?
+        if raw.id == matroska2.schema.SEGMENT_ID {
+            return raw
+        }
+        if raw.id == ebml2.context.EBML_VOID_ID || raw.id == ebml2.context.EBML_CRC_ID {
+            if raw.unknown {
+                fail HeadError.Invalid
+            }
+            if raw.data_offset > data.len() || raw.size > data.len() - raw.data_offset {
+                fail HeadError.Truncated
+            }
+            let end = raw.data_offset + raw.size
+            if end <= pos {
+                fail HeadError.Invalid
+            }
+            pos = end
+        } else {
+            fail HeadError.NoSegment
+        }
+    }
+    fail HeadError.NoSegment
+}
+
+/// Validate the EBML head the way mkclean's CheckMatroskaHead does, then locate Segment.
+/// Unknown-size Segment is accepted. The segment body is not copied.
+pub fn check_matroska_head(data: [u8]) -> HeadInfo fails { HeadError } {
+    if !ebml2.parse.buffer_starts_with_ebml_head(data) {
+        fail HeadError.NotEbml
+    }
+    let head = read_raw(data, 0, matroska2.schema.EBML_MAX_ID_LENGTH, matroska2.schema.EBML_MAX_SIZE_LENGTH)?
+    if head.id != ebml2.context.EBML_HEAD_ID {
+        fail HeadError.NotEbml
+    }
+    let head_limit = if head.unknown {
+        data.len()
+    } else if head.data_offset > data.len() || head.size > data.len() - head.data_offset {
+        fail HeadError.Truncated
+    } else {
+        head.data_offset + head.size
+    }
+    let (fields, scanned_to) = read_head_fields(data, head.data_offset, head_limit, matroska2.schema.EBML_MAX_ID_LENGTH, matroska2.schema.EBML_MAX_SIZE_LENGTH)?
+    validate_fields(fields)?
+    let max_id = if fields.has_max_id { fields.max_id } else { 4 }
+    let max_size = if fields.has_max_size { fields.max_size } else { 8 }
+    let segment_at = if head.unknown { scanned_to } else { head_limit }
+    let segment = find_segment(data, segment_at, max_id, max_size)?
+    let head_end = if head.unknown { segment.offset } else { head_limit }
+    finish_head(fields, head, head_end, segment, data.len())?
+}
+
+fn record_level1(cat: matroska2.schema.Catalog, raw: RawEl, end_offset: u64) -> Level1Elt {
+    let size: i64 = if raw.unknown { -1 } else { raw.size.to_i64() }
+    Level1Elt {
+        ebml_id: raw.id,
+        name: matroska2.schema.Catalog.name_of(cat, raw.id),
+        offset: raw.offset,
+        data_offset: raw.data_offset,
+        size: size,
+        unknown_size: raw.unknown,
+        end_offset: end_offset,
+        kind: matroska2.schema.Catalog.kind(cat, raw.id),
+    }
+}
+
+/// Scan top-level Segment children. Known-size clusters are skipped by size.
+/// Unknown-size clusters are walked only far enough to find the next sibling.
+pub fn scan_level1(data: [u8]) -> SegmentLayout fails { HeadError } {
+    let head = check_matroska_head(data)?
+    if !head.segment_unknown_size {
+        if head.segment_data_offset > data.len() || head.segment_size.to_u64() > data.len() - head.segment_data_offset {
+            fail HeadError.Truncated
+        }
+    }
+    let cat = matroska2.schema.Catalog.new()
+    let children: Vec<Level1Elt> = []
+    let pos = head.segment_data_offset
+    let limit = head.segment_end
+    while pos < limit {
+        let raw = read_raw(data, pos, head.max_id_length, head.max_size_length)?
+        if raw.offset >= limit {
+            break
+        }
+        let end = if raw.unknown {
+            let kind = matroska2.schema.Catalog.kind(cat, raw.id)
+            if kind != ebml2.context.KIND_MASTER {
+                fail HeadError.Invalid
+            }
+            discover_end(data, raw.data_offset, limit, cat, raw.id, head.max_id_length, head.max_size_length)?
+        } else {
+            child_end(data, raw, limit, cat, head.max_id_length, head.max_size_length)?
+        }
+        if end <= pos {
+            fail HeadError.Invalid
+        }
+        if end > limit {
+            fail HeadError.Invalid
+        }
+        children.push(record_level1(cat, raw, end))
+        pos = end
+    }
+    SegmentLayout { head: head, children: children }
+}
+
+pub fn cluster_count(layout: SegmentLayout) -> u64 {
+    let n = 0u64
+    let i = 0
+    while i < layout.children.len() {
+        if layout.children[i].ebml_id == matroska2.schema.CLUSTER_ID {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+fn u64_dec(v: u64) -> str {
+    if v == 0 {
+        return "0"
+    }
+    let n = v
+    let digs: Vec<u8> = []
+    while n > 0 {
+        digs.push((n % 10).to_u8())
+        n = n / 10
+    }
+    let out = "".clone()
+    let i = digs.len()
+    while i > 0 {
+        i = i - 1
+        out.push(dec_digit(digs[i]))
+    }
+    out
+}
+
+fn i64_dec(v: i64) -> str {
+    if v < 0 {
+        "-1"
+    } else {
+        u64_dec(v.to_u64())
+    }
+}
+
+fn dec_digit(d: u8) -> str {
+    if d == 0u8 { "0" }
+    else if d == 1u8 { "1" }
+    else if d == 2u8 { "2" }
+    else if d == 3u8 { "3" }
+    else if d == 4u8 { "4" }
+    else if d == 5u8 { "5" }
+    else if d == 6u8 { "6" }
+    else if d == 7u8 { "7" }
+    else if d == 8u8 { "8" }
+    else { "9" }
+}
+
+fn hex_nibble(n: u8) -> str {
+    if n == 0u8 { "0" }
+    else if n == 1u8 { "1" }
+    else if n == 2u8 { "2" }
+    else if n == 3u8 { "3" }
+    else if n == 4u8 { "4" }
+    else if n == 5u8 { "5" }
+    else if n == 6u8 { "6" }
+    else if n == 7u8 { "7" }
+    else if n == 8u8 { "8" }
+    else if n == 9u8 { "9" }
+    else if n == 10u8 { "A" }
+    else if n == 11u8 { "B" }
+    else if n == 12u8 { "C" }
+    else if n == 13u8 { "D" }
+    else if n == 14u8 { "E" }
+    else { "F" }
+}
+
+fn id_width(id: u32) -> u8 {
+    if id > 0x00FFFFFFu32 { 4u8 }
+    else if id > 0x0000FFFFu32 { 3u8 }
+    else if id > 0x000000FFu32 { 2u8 }
+    else { 1u8 }
+}
+
+fn byte_at(id: u32, from_right: u8) -> u8 {
+    let x = id.to_u64()
+    let k = 0u8
+    while k < from_right {
+        x = x / 256
+        k = k + 1
+    }
+    (x % 256).to_u8()
+}
+
+pub fn format_id(id: u32) -> str {
+    let width = id_width(id)
+    let s = "".clone()
+    let i = 0u8
+    while i < width {
+        let from_right = width - 1u8 - i
+        let b = byte_at(id, from_right)
+        s.push(hex_nibble(b / 16u8))
+        s.push(hex_nibble(b % 16u8))
+        i = i + 1u8
+    }
+    s
+}
+
+/// One line per level-1 element: id, name, offset, data offset, size, end.
+/// Tests compare this text with the C mkvtree level-1 layout.
+pub fn dump_level1(layout: SegmentLayout) -> str {
+    let h = layout.head
+    let unknown = if h.segment_unknown_size { "1" } else { "0" }
+    let doc = h.doc_type
+    let ver = u64_dec(h.doc_type_version)
+    let read = u64_dec(h.doc_type_read_version)
+    let profile = matroska2.schema.profile_label(h.profile)
+    let seg_off = u64_dec(h.segment_offset)
+    let seg_data = u64_dec(h.segment_data_offset)
+    let seg_size = i64_dec(h.segment_size)
+    let seg_end = u64_dec(h.segment_end)
+    let s = "DocType=${doc} DocTypeVersion=${ver} DocTypeReadVersion=${read} Profile=${profile}\nSegment offset=${seg_off} data=${seg_data} size=${seg_size} unknown=${unknown} end=${seg_end}\n".clone()
+    let i = 0
+    while i < layout.children.len() {
+        let elt = layout.children[i].clone()
+        let id = format_id(elt.ebml_id)
+        let name = elt.name
+        let off = u64_dec(elt.offset)
+        let data_at = u64_dec(elt.data_offset)
+        let size = i64_dec(elt.size)
+        let flag = if elt.unknown_size { "1" } else { "0" }
+        let end = u64_dec(elt.end_offset)
+        s.push("${id} ${name} offset=${off} data=${data_at} size=${size} unknown=${flag} end=${end}\n")
+        i = i + 1
+    }
+    s
+}
+
+fn push_id(mut b: Vec<u8>, id: u32) {
+    let width = id_width(id)
+    let i = 0u8
+    while i < width {
+        b.push(byte_at(id, width - 1u8 - i))
+        i = i + 1u8
+    }
+}
+
+fn push_size(mut b: Vec<u8>, size: u64) {
+    b.push(0x80u8 | size.to_u8())
+}
+
+fn push_unknown_size(mut b: Vec<u8>) {
+    b.push(0xFFu8)
+}
+
+fn append_all(mut dst: Vec<u8>, src: Vec<u8>) {
+    let i = 0
+    while i < src.len() {
+        dst.push(src[i])
+        i = i + 1
+    }
+}
+
+fn push_uint_el(mut b: Vec<u8>, id: u32, value: u64) {
+    push_id(mut b, id)
+    if value <= 0xFFu64 {
+        push_size(mut b, 1)
+        b.push(value.to_u8())
+    } else if value <= 0xFFFFu64 {
+        push_size(mut b, 2)
+        b.push((value / 256).to_u8())
+        b.push((value % 256).to_u8())
+    } else {
+        push_size(mut b, 3)
+        b.push((value / 65536).to_u8())
+        b.push(((value / 256) % 256).to_u8())
+        b.push((value % 256).to_u8())
+    }
+}
+
+fn push_bytes_el(mut b: Vec<u8>, id: u32, bytes: Vec<u8>) {
+    push_id(mut b, id)
+    push_size(mut b, bytes.len())
+    append_all(mut b, bytes)
+}
+
+fn sample_head(read_version: u64, max_id: u64, max_size: u64, doc_kind: u8, doc_ver: u64, doc_read: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_uint_el(mut body, ebml2.context.EBML_VERSION_ID, 1)
+    push_uint_el(mut body, ebml2.context.EBML_READ_VERSION_ID, read_version)
+    push_uint_el(mut body, ebml2.context.EBML_MAX_ID_LENGTH_ID, max_id)
+    push_uint_el(mut body, ebml2.context.EBML_MAX_SIZE_LENGTH_ID, max_size)
+    if doc_kind == 1u8 {
+        push_bytes_el(mut body, ebml2.context.EBML_DOCTYPE_ID, webm_bytes())
+    } else if doc_kind == 2u8 {
+        let bad: Vec<u8> = []
+        bad.push(0x6Eu8)
+        bad.push(0x6Fu8)
+        bad.push(0x70u8)
+        bad.push(0x65u8)
+        push_bytes_el(mut body, ebml2.context.EBML_DOCTYPE_ID, bad)
+    } else if doc_kind == 3u8 {
+        push_bytes_el(mut body, ebml2.context.EBML_DOCTYPE_ID, matroska_upper())
+    } else {
+        push_bytes_el(mut body, ebml2.context.EBML_DOCTYPE_ID, matroska_bytes())
+    }
+    push_uint_el(mut body, ebml2.context.EBML_DOCTYPE_VERSION_ID, doc_ver)
+    push_uint_el(mut body, ebml2.context.EBML_DOCTYPE_READ_VERSION_ID, doc_read)
+    let out: Vec<u8> = []
+    push_id(mut out, ebml2.context.EBML_HEAD_ID)
+    push_size(mut out, body.len())
+    append_all(mut out, body)
+    out
+}
+
+fn matroska_upper() -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push(0x4Du8)
+    v.push(0x41u8)
+    v.push(0x54u8)
+    v.push(0x52u8)
+    v.push(0x4Fu8)
+    v.push(0x53u8)
+    v.push(0x4Bu8)
+    v.push(0x41u8)
+    v
+}
+
+fn push_timestamp_scale(mut b: Vec<u8>) {
+    push_uint_el(mut b, matroska2.schema.TIMESTAMP_SCALE_ID, 1000000)
+}
+
+fn push_info(mut b: Vec<u8>) {
+    let body: Vec<u8> = []
+    push_timestamp_scale(mut body)
+    push_id(mut b, matroska2.schema.INFO_ID)
+    push_size(mut b, body.len())
+    append_all(mut b, body)
+}
+
+fn push_cluster_ts0(mut b: Vec<u8>) {
+    let body: Vec<u8> = []
+    push_uint_el(mut body, matroska2.schema.TIMESTAMP_ID, 0)
+    push_id(mut b, matroska2.schema.CLUSTER_ID)
+    push_size(mut b, body.len())
+    append_all(mut b, body)
+}
+
+fn with_segment_unknown(move head: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let out = head
+    push_id(mut out, matroska2.schema.SEGMENT_ID)
+    push_unknown_size(mut out)
+    append_all(mut out, body)
+    out
+}
+
+fn with_segment_sized(move head: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let out = head
+    push_id(mut out, matroska2.schema.SEGMENT_ID)
+    push_size(mut out, body.len())
+    append_all(mut out, body)
+    out
+}
+
+fn error_code(data: [u8]) -> u8 {
+    let result = try {
+        let _ = check_matroska_head(data)?
+        0u8
+    } catch {
+        HeadError.NotEbml => 1u8,
+        HeadError.Truncated => 2u8,
+        HeadError.Invalid => 3u8,
+        HeadError.BadReadVersion => 4u8,
+        HeadError.BadMaxIdLength => 5u8,
+        HeadError.BadMaxSizeLength => 6u8,
+        HeadError.BadDocType => 7u8,
+        HeadError.BadDocTypeReadVersion => 8u8,
+        HeadError.NoSegment => 9u8,
+    }
+    result
+}
+
+fn scan_error(data: [u8]) -> u8 {
+    let result = try {
+        let _ = scan_level1(data)?
+        0u8
+    } catch {
+        HeadError.NotEbml => 1u8,
+        HeadError.Truncated => 2u8,
+        HeadError.Invalid => 3u8,
+        HeadError.BadReadVersion => 4u8,
+        HeadError.BadMaxIdLength => 5u8,
+        HeadError.BadMaxSizeLength => 6u8,
+        HeadError.BadDocType => 7u8,
+        HeadError.BadDocTypeReadVersion => 8u8,
+        HeadError.NoSegment => 9u8,
+    }
+    result
+}
+
+test "matroska v4 unknown-size segment records info and clusters by offset" {
+    let body: Vec<u8> = []
+    push_info(mut body)
+    push_cluster_ts0(mut body)
+    push_cluster_ts0(mut body)
+    let file = with_segment_unknown(sample_head(1, 4, 8, 0, 4, 2), body)
+    let layout = scan_level1(file)?
+    assert layout.head.doc_type == "matroska"
+    assert layout.head.doc_type_version == 4
+    assert layout.head.doc_type_read_version == 2
+    assert layout.head.profile == matroska2.schema.PROFILE_MATROSKA_V4
+    assert layout.head.segment_unknown_size
+    assert layout.head.segment_size == -1
+    assert layout.head.head_end == 40
+    assert layout.head.segment_offset == 40
+    assert layout.head.segment_data_offset == 45
+    assert layout.children.len() == 3
+    assert layout.children[0].ebml_id == matroska2.schema.INFO_ID
+    assert layout.children[0].name == "Info"
+    assert layout.children[0].offset == 45
+    assert layout.children[0].data_offset == 50
+    assert layout.children[0].size == 7
+    assert layout.children[0].end_offset == 57
+    assert layout.children[1].ebml_id == matroska2.schema.CLUSTER_ID
+    assert layout.children[1].offset == 57
+    assert layout.children[1].data_offset == 62
+    assert layout.children[1].size == 3
+    assert layout.children[1].unknown_size == false
+    assert layout.children[2].offset == 65
+    assert layout.children[2].end_offset == 73
+    assert cluster_count(layout) == 2
+    let dumped = dump_level1(layout)
+    assert dumped == "DocType=matroska DocTypeVersion=4 DocTypeReadVersion=2 Profile=MatroskaV4\nSegment offset=40 data=45 size=-1 unknown=1 end=73\n1549A966 Info offset=45 data=50 size=7 unknown=0 end=57\n1F43B675 Cluster offset=57 data=62 size=3 unknown=0 end=65\n1F43B675 Cluster offset=65 data=70 size=3 unknown=0 end=73\n"
+}
+
+test "known-size segment and a void before it" {
+    let body: Vec<u8> = []
+    push_info(mut body)
+    push_cluster_ts0(mut body)
+    let file = with_segment_sized(sample_head(1, 4, 8, 0, 2, 2), body.clone())
+    let layout = scan_level1(file)?
+    assert layout.head.segment_unknown_size == false
+    assert layout.head.segment_size == 20
+    assert layout.head.profile == matroska2.schema.PROFILE_MATROSKA_V2
+    assert layout.children.len() == 2
+    assert layout.children[1].kind == ebml2.context.KIND_BINARY || layout.children[1].kind == ebml2.context.KIND_MASTER
+
+    let head = sample_head(1, 4, 8, 0, 1, 1)
+    let padded = head
+    push_id(mut padded, ebml2.context.EBML_VOID_ID)
+    push_size(mut padded, 2)
+    padded.push(0x00u8)
+    padded.push(0x00u8)
+    push_id(mut padded, matroska2.schema.SEGMENT_ID)
+    push_size(mut padded, body.len())
+    append_all(mut padded, body)
+    let skipped = scan_level1(padded)?
+    assert skipped.head.segment_offset == 44
+    assert skipped.head.profile == matroska2.schema.PROFILE_MATROSKA_V1
+    assert skipped.children.len() == 2
+}
+
+test "webm profile is selected from the doctype, not the version" {
+    let body: Vec<u8> = []
+    push_info(mut body)
+    let file = with_segment_unknown(sample_head(1, 4, 8, 1, 4, 2), body)
+    let info = check_matroska_head(file)?
+    assert info.doc_type == "webm"
+    assert info.profile == matroska2.schema.PROFILE_WEBM
+    assert error_code(sample_head(1, 4, 8, 3, 1, 1)) == 7
+}
+
+test "head errors are specific and a missing head is not a segment" {
+    let empty: Vec<u8> = []
+    assert error_code(empty) == 1
+    let junk: Vec<u8> = []
+    junk.push(0x00u8)
+    assert error_code(junk) == 1
+    assert error_code(sample_head(2, 4, 8, 0, 1, 1)) == 4
+    assert error_code(sample_head(1, 5, 8, 0, 1, 1)) == 5
+    assert error_code(sample_head(1, 4, 9, 0, 1, 1)) == 6
+    assert error_code(sample_head(1, 4, 8, 2, 1, 1)) == 7
+    assert error_code(sample_head(1, 4, 8, 0, 1, 255)) == 8
+    let head_only = sample_head(1, 4, 8, 0, 4, 2)
+    assert error_code(head_only) == 9
+}
+
+test "unknown-size cluster ends at the next cluster and does not copy the block" {
+    let head = sample_head(1, 4, 8, 0, 4, 1)
+    let block: Vec<u8> = []
+    block.push(0x81u8)
+    block.push(0x00u8)
+    block.push(0x00u8)
+    block.push(0x00u8)
+    block.push(0x11u8)
+    let cluster_body: Vec<u8> = []
+    push_uint_el(mut cluster_body, matroska2.schema.TIMESTAMP_ID, 0)
+    push_id(mut cluster_body, matroska2.schema.SIMPLE_BLOCK_ID)
+    push_size(mut cluster_body, block.len())
+    append_all(mut cluster_body, block)
+    let file = head
+    push_id(mut file, matroska2.schema.SEGMENT_ID)
+    push_unknown_size(mut file)
+    push_id(mut file, matroska2.schema.CLUSTER_ID)
+    push_unknown_size(mut file)
+    append_all(mut file, cluster_body)
+    let second: Vec<u8> = []
+    push_cluster_ts0(mut second)
+    append_all(mut file, second)
+    let layout = scan_level1(file)?
+    assert layout.children.len() == 2
+    assert layout.children[0].unknown_size
+    assert layout.children[0].size == -1
+    assert layout.children[0].offset == 45
+    assert layout.children[0].data_offset == 50
+    assert layout.children[0].end_offset == 60
+    assert layout.children[1].offset == 60
+    assert layout.children[1].unknown_size == false
+    assert layout.children[1].size == 3
+    assert layout.children[0].end_offset == layout.children[1].offset
+}
+
+test "truncated segment body and an illegal vint fail cleanly" {
+    let head = sample_head(1, 4, 8, 0, 1, 1)
+    let short = head.clone()
+    push_id(mut short, matroska2.schema.SEGMENT_ID)
+    push_size(mut short, 10)
+    short.push(0xE7u8)
+    assert scan_error(short) == 2
+    let bad = head
+    push_id(mut bad, matroska2.schema.SEGMENT_ID)
+    push_size(mut bad, 1)
+    bad.push(0x00u8)
+    assert scan_error(bad) == 3
+}
+
+fn file_dump(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let text = try {
+        let layout = scan_level1(data)?
+        dump_level1(layout)
+    } catch {
+        HeadError.NotEbml => "ERR1",
+        HeadError.Truncated => "ERR2",
+        HeadError.Invalid => "ERR3",
+        HeadError.BadReadVersion => "ERR4",
+        HeadError.BadMaxIdLength => "ERR5",
+        HeadError.BadMaxSizeLength => "ERR6",
+        HeadError.BadDocType => "ERR7",
+        HeadError.BadDocTypeReadVersion => "ERR8",
+        HeadError.NoSegment => "ERR9",
+    }
+    text
+}
+
+fn file_scan_code(path: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    scan_error(data)
+}
+
+/// Level-1 layout locked to C mkvtree --pos on the mkclean corpus. Refs #46.
+test "corpus level-1 layout matches mkvtree" provide { std.sys.Host } {
+    assert file_dump("../blood-mkclean/test-corpus/test-ffmpeg-default.mkv")? == "DocType=matroska DocTypeVersion=4 DocTypeReadVersion=2 Profile=MatroskaV4\nSegment offset=40 data=52 size=137716 unknown=0 end=137768\n114D9B74 SeekHead offset=52 data=57 size=65 unknown=0 end=122\nEC Void offset=122 data=131 size=82 unknown=0 end=213\n1549A966 Info offset=213 data=218 size=73 unknown=0 end=291\n1654AE6B Tracks offset=291 data=297 size=235 unknown=0 end=532\n1254C367 Tags offset=532 data=538 size=216 unknown=0 end=754\n1F43B675 Cluster offset=754 data=760 size=13399 unknown=0 end=14159\n1F43B675 Cluster offset=14159 data=14165 size=13614 unknown=0 end=27779\n1F43B675 Cluster offset=27779 data=27785 size=13606 unknown=0 end=41391\n1F43B675 Cluster offset=41391 data=41397 size=13646 unknown=0 end=55043\n1F43B675 Cluster offset=55043 data=55049 size=13397 unknown=0 end=68446\n1F43B675 Cluster offset=68446 data=68452 size=13808 unknown=0 end=82260\n1F43B675 Cluster offset=82260 data=82266 size=13795 unknown=0 end=96061\n1F43B675 Cluster offset=96061 data=96067 size=13591 unknown=0 end=109658\n1F43B675 Cluster offset=109658 data=109664 size=13494 unknown=0 end=123158\n1F43B675 Cluster offset=123158 data=123164 size=14408 unknown=0 end=137572\n1C53BB6B Cues offset=137572 data=137578 size=190 unknown=0 end=137768\n"
+    assert file_dump("../blood-mkclean/test-corpus/test-ffmpeg-cues-front.mkv")? == "DocType=matroska DocTypeVersion=4 DocTypeReadVersion=2 Profile=MatroskaV4\nSegment offset=40 data=52 size=137716 unknown=0 end=137768\n114D9B74 SeekHead offset=52 data=57 size=64 unknown=0 end=121\nEC Void offset=121 data=130 size=83 unknown=0 end=213\n1549A966 Info offset=213 data=218 size=73 unknown=0 end=291\n1654AE6B Tracks offset=291 data=297 size=235 unknown=0 end=532\n1254C367 Tags offset=532 data=538 size=216 unknown=0 end=754\n1C53BB6B Cues offset=754 data=760 size=190 unknown=0 end=950\n1F43B675 Cluster offset=950 data=956 size=13399 unknown=0 end=14355\n1F43B675 Cluster offset=14355 data=14361 size=13614 unknown=0 end=27975\n1F43B675 Cluster offset=27975 data=27981 size=13606 unknown=0 end=41587\n1F43B675 Cluster offset=41587 data=41593 size=13646 unknown=0 end=55239\n1F43B675 Cluster offset=55239 data=55245 size=13397 unknown=0 end=68642\n1F43B675 Cluster offset=68642 data=68648 size=13808 unknown=0 end=82456\n1F43B675 Cluster offset=82456 data=82462 size=13795 unknown=0 end=96257\n1F43B675 Cluster offset=96257 data=96263 size=13591 unknown=0 end=109854\n1F43B675 Cluster offset=109854 data=109860 size=13494 unknown=0 end=123354\n1F43B675 Cluster offset=123354 data=123360 size=14408 unknown=0 end=137768\n"
+    assert file_dump("../blood-mkclean/test-corpus/test-mkclean-0.9-optimize.mkv")? == "DocType=matroska DocTypeVersion=2 DocTypeReadVersion=2 Profile=MatroskaV2\nSegment offset=30 data=37 size=137303 unknown=0 end=137340\n114D9B74 SeekHead offset=37 data=42 size=110 unknown=0 end=152\nEC Void offset=152 data=154 size=86 unknown=0 end=240\n1549A966 Info offset=240 data=245 size=125 unknown=0 end=370\n1654AE6B Tracks offset=370 data=376 size=219 unknown=0 end=595\n1254C367 Tags offset=595 data=601 size=214 unknown=0 end=815\n1C53BB6B Cues offset=815 data=821 size=160 unknown=0 end=981\n1F43B675 Cluster offset=981 data=987 size=13349 unknown=0 end=14336\n1F43B675 Cluster offset=14336 data=14342 size=13568 unknown=0 end=27910\n1F43B675 Cluster offset=27910 data=27916 size=13560 unknown=0 end=41476\n1F43B675 Cluster offset=41476 data=41482 size=13600 unknown=0 end=55082\n1F43B675 Cluster offset=55082 data=55088 size=13351 unknown=0 end=68439\n1F43B675 Cluster offset=68439 data=68445 size=13763 unknown=0 end=82208\n1F43B675 Cluster offset=82208 data=82214 size=13750 unknown=0 end=95964\n1F43B675 Cluster offset=95964 data=95970 size=13546 unknown=0 end=109516\n1F43B675 Cluster offset=109516 data=109522 size=13449 unknown=0 end=122971\n1F43B675 Cluster offset=122971 data=122977 size=14363 unknown=0 end=137340\n"
+    assert file_dump("../blood-mkclean/test-corpus/test-mkvmerge-default.mkv")? == "DocType=matroska DocTypeVersion=4 DocTypeReadVersion=2 Profile=MatroskaV4\nSegment offset=40 data=52 size=140878 unknown=0 end=140930\n114D9B74 SeekHead offset=52 data=57 size=62 unknown=0 end=119\nEC Void offset=119 data=122 size=4029 unknown=0 end=4151\n1549A966 Info offset=4151 data=4156 size=119 unknown=0 end=4275\n1654AE6B Tracks offset=4275 data=4281 size=223 unknown=0 end=4504\nEC Void offset=4504 data=4507 size=1123 unknown=0 end=5630\n1F43B675 Cluster offset=5630 data=5636 size=14061 unknown=0 end=19697\n1F43B675 Cluster offset=19697 data=19703 size=13347 unknown=0 end=33050\n1F43B675 Cluster offset=33050 data=33056 size=13355 unknown=0 end=46411\n1F43B675 Cluster offset=46411 data=46417 size=13404 unknown=0 end=59821\n1F43B675 Cluster offset=59821 data=59827 size=13160 unknown=0 end=72987\n1F43B675 Cluster offset=72987 data=72993 size=13549 unknown=0 end=86542\n1F43B675 Cluster offset=86542 data=86548 size=13558 unknown=0 end=100106\n1F43B675 Cluster offset=100106 data=100112 size=13332 unknown=0 end=113444\n1F43B675 Cluster offset=113444 data=113450 size=13278 unknown=0 end=126728\n1F43B675 Cluster offset=126728 data=126734 size=13257 unknown=0 end=139991\n1C53BB6B Cues offset=139991 data=139997 size=185 unknown=0 end=140182\n1254C367 Tags offset=140182 data=140188 size=742 unknown=0 end=140930\n"
+}
+
+test "bad fixtures fail the head or the level-1 scan" provide { std.sys.Host } {
+    assert file_scan_code("../tests/fixtures/illegal_vint.mkv")? == 1u8
+    assert file_scan_code("../tests/fixtures/truncated_ebml.mkv")? == 2u8
+    assert file_scan_code("../tests/fixtures/truncated_cluster.mkv")? == 9u8
+}

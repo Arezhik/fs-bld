@@ -94,6 +94,23 @@ jobs:
         working-directory: blood-ebml2
         run: blood test
 
+  test-matroska2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.27
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Run matroska2 Blood tests
+        working-directory: blood-matroska2
+        run: blood test
+
   # Python-only. Remux byte parity is still a stub (Phase 1 remux lands in a later PR),
   # so this job does not run the side-by-side corpus comparison.
   test-harness:

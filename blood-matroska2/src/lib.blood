@@ -1,0 +1,11 @@
+/// Matroska subset used by mkclean. Schema and the level-1 reader live in
+/// `schema.blood` and `segment.blood`. Refs #46.
+namespace matroska2
+
+pub fn package_name() -> str {
+    "matroska2"
+}
+
+test "package root is matroska2" {
+    assert package_name() == "matroska2"
+}

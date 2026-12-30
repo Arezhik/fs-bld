@@ -1,0 +1,1014 @@
+/// Matroska EBML schema used by mkclean. IDs and names follow libmatroska2
+/// `matroska_sem.c`. Profile bits are the masks C stores on each semantic.
+/// Refs #46.
+namespace matroska2.schema
+
+const K_MASTER: u8 = 1
+const K_UINT: u8 = 2
+const K_SINT: u8 = 3
+const K_FLOAT: u8 = 4
+const K_DATE: u8 = 5
+const K_STRING: u8 = 6
+const K_BINARY: u8 = 8
+
+/// Disabled in this profile. Bit positions match libmatroska2 `matroska.h`:
+/// v1, v2, v3, WebM, DivX, v4, v5. Refs #46.
+pub const PROFILE_MATROSKA_V1: u32 = 0x0001u32
+pub const PROFILE_MATROSKA_V2: u32 = 0x0002u32
+pub const PROFILE_MATROSKA_V3: u32 = 0x0004u32
+pub const PROFILE_WEBM: u32 = 0x0008u32
+pub const PROFILE_DIVX: u32 = 0x0010u32
+pub const PROFILE_MATROSKA_V4: u32 = 0x0020u32
+pub const PROFILE_MATROSKA_V5: u32 = 0x0040u32
+
+pub const EBML_MAX_VERSION: u64 = 1
+pub const EBML_MAX_ID_LENGTH: u64 = 4
+pub const EBML_MAX_SIZE_LENGTH: u64 = 8
+pub const MATROSKA_MAX_DOCTYPE_READ_VERSION: u64 = 2
+pub const WEBM_MAX_DOCTYPE_READ_VERSION: u64 = 2
+
+pub const SEGMENT_ID: u32 = 0x18538067u32
+pub const SEEK_HEAD_ID: u32 = 0x114D9B74u32
+pub const SEEK_ID: u32 = 0x4DBBu32
+pub const SEEK_ID_ID: u32 = 0x53ABu32
+pub const SEEK_POSITION_ID: u32 = 0x53ACu32
+pub const INFO_ID: u32 = 0x1549A966u32
+pub const SEGMENT_UUID_ID: u32 = 0x73A4u32
+pub const SEGMENT_FILENAME_ID: u32 = 0x7384u32
+pub const PREV_UUID_ID: u32 = 0x3CB923u32
+pub const PREV_FILENAME_ID: u32 = 0x3C83ABu32
+pub const NEXT_UUID_ID: u32 = 0x3EB923u32
+pub const NEXT_FILENAME_ID: u32 = 0x3E83BBu32
+pub const SEGMENT_FAMILY_ID: u32 = 0x4444u32
+pub const CHAPTER_TRANSLATE_ID: u32 = 0x6924u32
+pub const CHAPTER_TRANSLATE_ID_ID: u32 = 0x69A5u32
+pub const CHAPTER_TRANSLATE_CODEC_ID: u32 = 0x69BFu32
+pub const CHAPTER_TRANSLATE_EDITION_UID_ID: u32 = 0x69FCu32
+pub const TIMESTAMP_SCALE_ID: u32 = 0x2AD7B1u32
+pub const DURATION_ID: u32 = 0x4489u32
+pub const DATE_UTC_ID: u32 = 0x4461u32
+pub const TITLE_ID: u32 = 0x7BA9u32
+pub const MUXING_APP_ID: u32 = 0x4D80u32
+pub const WRITING_APP_ID: u32 = 0x5741u32
+pub const CLUSTER_ID: u32 = 0x1F43B675u32
+pub const TIMESTAMP_ID: u32 = 0xE7u32
+pub const SILENT_TRACKS_ID: u32 = 0x5854u32
+pub const SILENT_TRACK_NUMBER_ID: u32 = 0x58D7u32
+pub const POSITION_ID: u32 = 0xA7u32
+pub const PREV_SIZE_ID: u32 = 0xABu32
+pub const SIMPLE_BLOCK_ID: u32 = 0xA3u32
+pub const BLOCK_GROUP_ID: u32 = 0xA0u32
+pub const BLOCK_ID: u32 = 0xA1u32
+pub const BLOCK_VIRTUAL_ID: u32 = 0xA2u32
+pub const BLOCK_ADDITIONS_ID: u32 = 0x75A1u32
+pub const BLOCK_MORE_ID: u32 = 0xA6u32
+pub const BLOCK_ADDITIONAL_ID: u32 = 0xA5u32
+pub const BLOCK_ADD_ID_ID: u32 = 0xEEu32
+pub const BLOCK_DURATION_ID: u32 = 0x9Bu32
+pub const REFERENCE_PRIORITY_ID: u32 = 0xFAu32
+pub const REFERENCE_BLOCK_ID: u32 = 0xFBu32
+pub const REFERENCE_VIRTUAL_ID: u32 = 0xFDu32
+pub const CODEC_STATE_ID: u32 = 0xA4u32
+pub const DISCARD_PADDING_ID: u32 = 0x75A2u32
+pub const SLICES_ID: u32 = 0x8Eu32
+pub const TIME_SLICE_ID: u32 = 0xE8u32
+pub const LACE_NUMBER_ID: u32 = 0xCCu32
+pub const FRAME_NUMBER_ID: u32 = 0xCDu32
+pub const BLOCK_ADDITION_ID_ID: u32 = 0xCBu32
+pub const DELAY_ID: u32 = 0xCEu32
+pub const SLICE_DURATION_ID: u32 = 0xCFu32
+pub const REFERENCE_FRAME_ID: u32 = 0xC8u32
+pub const REFERENCE_OFFSET_ID: u32 = 0xC9u32
+pub const REFERENCE_TIMESTAMP_ID: u32 = 0xCAu32
+pub const ENCRYPTED_BLOCK_ID: u32 = 0xAFu32
+pub const TRACKS_ID: u32 = 0x1654AE6Bu32
+pub const TRACK_ENTRY_ID: u32 = 0xAEu32
+pub const TRACK_NUMBER_ID: u32 = 0xD7u32
+pub const TRACK_UID_ID: u32 = 0x73C5u32
+pub const TRACK_TYPE_ID: u32 = 0x83u32
+pub const FLAG_ENABLED_ID: u32 = 0xB9u32
+pub const FLAG_DEFAULT_ID: u32 = 0x88u32
+pub const FLAG_FORCED_ID: u32 = 0x55AAu32
+pub const FLAG_HEARING_IMPAIRED_ID: u32 = 0x55ABu32
+pub const FLAG_VISUAL_IMPAIRED_ID: u32 = 0x55ACu32
+pub const FLAG_TEXT_DESCRIPTIONS_ID: u32 = 0x55ADu32
+pub const FLAG_ORIGINAL_ID: u32 = 0x55AEu32
+pub const FLAG_COMMENTARY_ID: u32 = 0x55AFu32
+pub const FLAG_LACING_ID: u32 = 0x9Cu32
+pub const MIN_CACHE_ID: u32 = 0x6DE7u32
+pub const MAX_CACHE_ID: u32 = 0x6DF8u32
+pub const DEFAULT_DURATION_ID: u32 = 0x23E383u32
+pub const DEFAULT_DECODED_FIELD_DURATION_ID: u32 = 0x234E7Au32
+pub const TRACK_TIMESTAMP_SCALE_ID: u32 = 0x23314Fu32
+pub const TRACK_OFFSET_ID: u32 = 0x537Fu32
+pub const MAX_BLOCK_ADDITION_ID_ID: u32 = 0x55EEu32
+pub const BLOCK_ADDITION_MAPPING_ID: u32 = 0x41E4u32
+pub const BLOCK_ADD_ID_VALUE_ID: u32 = 0x41F0u32
+pub const BLOCK_ADD_ID_NAME_ID: u32 = 0x41A4u32
+pub const BLOCK_ADD_ID_TYPE_ID: u32 = 0x41E7u32
+pub const BLOCK_ADD_ID_EXTRA_DATA_ID: u32 = 0x41EDu32
+pub const NAME_ID: u32 = 0x536Eu32
+pub const LANGUAGE_ID: u32 = 0x22B59Cu32
+pub const LANGUAGE_BCP47_ID: u32 = 0x22B59Du32
+pub const CODEC_ID_ID: u32 = 0x86u32
+pub const CODEC_PRIVATE_ID: u32 = 0x63A2u32
+pub const CODEC_NAME_ID: u32 = 0x258688u32
+pub const ATTACHMENT_LINK_ID: u32 = 0x7446u32
+pub const CODEC_SETTINGS_ID: u32 = 0x3A9697u32
+pub const CODEC_INFO_URL_ID: u32 = 0x3B4040u32
+pub const CODEC_DOWNLOAD_URL_ID: u32 = 0x26B240u32
+pub const CODEC_DECODE_ALL_ID: u32 = 0xAAu32
+pub const TRACK_OVERLAY_ID: u32 = 0x6FABu32
+pub const CODEC_DELAY_ID: u32 = 0x56AAu32
+pub const SEEK_PRE_ROLL_ID: u32 = 0x56BBu32
+pub const TRACK_TRANSLATE_ID: u32 = 0x6624u32
+pub const TRACK_TRANSLATE_TRACK_ID_ID: u32 = 0x66A5u32
+pub const TRACK_TRANSLATE_CODEC_ID: u32 = 0x66BFu32
+pub const TRACK_TRANSLATE_EDITION_UID_ID: u32 = 0x66FCu32
+pub const VIDEO_ID: u32 = 0xE0u32
+pub const FLAG_INTERLACED_ID: u32 = 0x9Au32
+pub const FIELD_ORDER_ID: u32 = 0x9Du32
+pub const STEREO_MODE_ID: u32 = 0x53B8u32
+pub const ALPHA_MODE_ID: u32 = 0x53C0u32
+pub const OLD_STEREO_MODE_ID: u32 = 0x53B9u32
+pub const PIXEL_WIDTH_ID: u32 = 0xB0u32
+pub const PIXEL_HEIGHT_ID: u32 = 0xBAu32
+pub const PIXEL_CROP_BOTTOM_ID: u32 = 0x54AAu32
+pub const PIXEL_CROP_TOP_ID: u32 = 0x54BBu32
+pub const PIXEL_CROP_LEFT_ID: u32 = 0x54CCu32
+pub const PIXEL_CROP_RIGHT_ID: u32 = 0x54DDu32
+pub const DISPLAY_WIDTH_ID: u32 = 0x54B0u32
+pub const DISPLAY_HEIGHT_ID: u32 = 0x54BAu32
+pub const DISPLAY_UNIT_ID: u32 = 0x54B2u32
+pub const ASPECT_RATIO_TYPE_ID: u32 = 0x54B3u32
+pub const UNCOMPRESSED_FOURCC_ID: u32 = 0x2EB524u32
+pub const GAMMA_VALUE_ID: u32 = 0x2FB523u32
+pub const FRAME_RATE_ID: u32 = 0x2383E3u32
+pub const COLOUR_ID: u32 = 0x55B0u32
+pub const MATRIX_COEFFICIENTS_ID: u32 = 0x55B1u32
+pub const BITS_PER_CHANNEL_ID: u32 = 0x55B2u32
+pub const CHROMA_SUBSAMPLING_HORZ_ID: u32 = 0x55B3u32
+pub const CHROMA_SUBSAMPLING_VERT_ID: u32 = 0x55B4u32
+pub const CB_SUBSAMPLING_HORZ_ID: u32 = 0x55B5u32
+pub const CB_SUBSAMPLING_VERT_ID: u32 = 0x55B6u32
+pub const CHROMA_SITING_HORZ_ID: u32 = 0x55B7u32
+pub const CHROMA_SITING_VERT_ID: u32 = 0x55B8u32
+pub const RANGE_ID: u32 = 0x55B9u32
+pub const TRANSFER_CHARACTERISTICS_ID: u32 = 0x55BAu32
+pub const PRIMARIES_ID: u32 = 0x55BBu32
+pub const MAX_CLL_ID: u32 = 0x55BCu32
+pub const MAX_FALL_ID: u32 = 0x55BDu32
+pub const MASTERING_METADATA_ID: u32 = 0x55D0u32
+pub const PRIMARY_R_CHROMATICITY_X_ID: u32 = 0x55D1u32
+pub const PRIMARY_R_CHROMATICITY_Y_ID: u32 = 0x55D2u32
+pub const PRIMARY_G_CHROMATICITY_X_ID: u32 = 0x55D3u32
+pub const PRIMARY_G_CHROMATICITY_Y_ID: u32 = 0x55D4u32
+pub const PRIMARY_B_CHROMATICITY_X_ID: u32 = 0x55D5u32
+pub const PRIMARY_B_CHROMATICITY_Y_ID: u32 = 0x55D6u32
+pub const WHITE_POINT_CHROMATICITY_X_ID: u32 = 0x55D7u32
+pub const WHITE_POINT_CHROMATICITY_Y_ID: u32 = 0x55D8u32
+pub const LUMINANCE_MAX_ID: u32 = 0x55D9u32
+pub const LUMINANCE_MIN_ID: u32 = 0x55DAu32
+pub const PROJECTION_ID: u32 = 0x7670u32
+pub const PROJECTION_TYPE_ID: u32 = 0x7671u32
+pub const PROJECTION_PRIVATE_ID: u32 = 0x7672u32
+pub const PROJECTION_POSE_YAW_ID: u32 = 0x7673u32
+pub const PROJECTION_POSE_PITCH_ID: u32 = 0x7674u32
+pub const PROJECTION_POSE_ROLL_ID: u32 = 0x7675u32
+pub const AUDIO_ID: u32 = 0xE1u32
+pub const SAMPLING_FREQUENCY_ID: u32 = 0xB5u32
+pub const OUTPUT_SAMPLING_FREQUENCY_ID: u32 = 0x78B5u32
+pub const CHANNELS_ID: u32 = 0x9Fu32
+pub const CHANNEL_POSITIONS_ID: u32 = 0x7D7Bu32
+pub const BIT_DEPTH_ID: u32 = 0x6264u32
+pub const EMPHASIS_ID: u32 = 0x52F1u32
+pub const TRACK_OPERATION_ID: u32 = 0xE2u32
+pub const TRACK_COMBINE_PLANES_ID: u32 = 0xE3u32
+pub const TRACK_PLANE_ID: u32 = 0xE4u32
+pub const TRACK_PLANE_UID_ID: u32 = 0xE5u32
+pub const TRACK_PLANE_TYPE_ID: u32 = 0xE6u32
+pub const TRACK_JOIN_BLOCKS_ID: u32 = 0xE9u32
+pub const TRACK_JOIN_UID_ID: u32 = 0xEDu32
+pub const TRICK_TRACK_UID_ID: u32 = 0xC0u32
+pub const TRICK_TRACK_SEGMENT_UID_ID: u32 = 0xC1u32
+pub const TRICK_TRACK_FLAG_ID: u32 = 0xC6u32
+pub const TRICK_MASTER_TRACK_UID_ID: u32 = 0xC7u32
+pub const TRICK_MASTER_TRACK_SEGMENT_UID_ID: u32 = 0xC4u32
+pub const CONTENT_ENCODINGS_ID: u32 = 0x6D80u32
+pub const CONTENT_ENCODING_ID: u32 = 0x6240u32
+pub const CONTENT_ENCODING_ORDER_ID: u32 = 0x5031u32
+pub const CONTENT_ENCODING_SCOPE_ID: u32 = 0x5032u32
+pub const CONTENT_ENCODING_TYPE_ID: u32 = 0x5033u32
+pub const CONTENT_COMPRESSION_ID: u32 = 0x5034u32
+pub const CONTENT_COMP_ALGO_ID: u32 = 0x4254u32
+pub const CONTENT_COMP_SETTINGS_ID: u32 = 0x4255u32
+pub const CONTENT_ENCRYPTION_ID: u32 = 0x5035u32
+pub const CONTENT_ENC_ALGO_ID: u32 = 0x47E1u32
+pub const CONTENT_ENC_KEY_ID_ID: u32 = 0x47E2u32
+pub const CONTENT_ENC_AES_SETTINGS_ID: u32 = 0x47E7u32
+pub const AES_SETTINGS_CIPHER_MODE_ID: u32 = 0x47E8u32
+pub const CONTENT_SIGNATURE_ID: u32 = 0x47E3u32
+pub const CONTENT_SIG_KEY_ID_ID: u32 = 0x47E4u32
+pub const CONTENT_SIG_ALGO_ID: u32 = 0x47E5u32
+pub const CONTENT_SIG_HASH_ALGO_ID: u32 = 0x47E6u32
+pub const CUES_ID: u32 = 0x1C53BB6Bu32
+pub const CUE_POINT_ID: u32 = 0xBBu32
+pub const CUE_TIME_ID: u32 = 0xB3u32
+pub const CUE_TRACK_POSITIONS_ID: u32 = 0xB7u32
+pub const CUE_TRACK_ID: u32 = 0xF7u32
+pub const CUE_CLUSTER_POSITION_ID: u32 = 0xF1u32
+pub const CUE_RELATIVE_POSITION_ID: u32 = 0xF0u32
+pub const CUE_DURATION_ID: u32 = 0xB2u32
+pub const CUE_BLOCK_NUMBER_ID: u32 = 0x5378u32
+pub const CUE_CODEC_STATE_ID: u32 = 0xEAu32
+pub const CUE_REFERENCE_ID: u32 = 0xDBu32
+pub const CUE_REF_TIME_ID: u32 = 0x96u32
+pub const CUE_REF_CLUSTER_ID: u32 = 0x97u32
+pub const CUE_REF_NUMBER_ID: u32 = 0x535Fu32
+pub const CUE_REF_CODEC_STATE_ID: u32 = 0xEBu32
+pub const ATTACHMENTS_ID: u32 = 0x1941A469u32
+pub const ATTACHED_FILE_ID: u32 = 0x61A7u32
+pub const FILE_DESCRIPTION_ID: u32 = 0x467Eu32
+pub const FILE_NAME_ID: u32 = 0x466Eu32
+pub const FILE_MEDIA_TYPE_ID: u32 = 0x4660u32
+pub const FILE_DATA_ID: u32 = 0x465Cu32
+pub const FILE_UID_ID: u32 = 0x46AEu32
+pub const FILE_REFERRAL_ID: u32 = 0x4675u32
+pub const FILE_USED_START_TIME_ID: u32 = 0x4661u32
+pub const FILE_USED_END_TIME_ID: u32 = 0x4662u32
+pub const CHAPTERS_ID: u32 = 0x1043A770u32
+pub const EDITION_ENTRY_ID: u32 = 0x45B9u32
+pub const EDITION_UID_ID: u32 = 0x45BCu32
+pub const EDITION_FLAG_HIDDEN_ID: u32 = 0x45BDu32
+pub const EDITION_FLAG_DEFAULT_ID: u32 = 0x45DBu32
+pub const EDITION_FLAG_ORDERED_ID: u32 = 0x45DDu32
+pub const EDITION_DISPLAY_ID: u32 = 0x4520u32
+pub const EDITION_STRING_ID: u32 = 0x4521u32
+pub const EDITION_LANGUAGE_IETF_ID: u32 = 0x45E4u32
+pub const CHAPTER_ATOM_ID: u32 = 0xB6u32
+pub const CHAPTER_UID_ID: u32 = 0x73C4u32
+pub const CHAPTER_STRING_UID_ID: u32 = 0x5654u32
+pub const CHAPTER_TIME_START_ID: u32 = 0x91u32
+pub const CHAPTER_TIME_END_ID: u32 = 0x92u32
+pub const CHAPTER_FLAG_HIDDEN_ID: u32 = 0x98u32
+pub const CHAPTER_FLAG_ENABLED_ID: u32 = 0x4598u32
+pub const CHAPTER_SEGMENT_UUID_ID: u32 = 0x6E67u32
+pub const CHAPTER_SKIP_TYPE_ID: u32 = 0x4588u32
+pub const CHAPTER_SEGMENT_EDITION_UID_ID: u32 = 0x6EBCu32
+pub const CHAPTER_PHYSICAL_EQUIV_ID: u32 = 0x63C3u32
+pub const CHAPTER_TRACK_ID: u32 = 0x8Fu32
+pub const CHAPTER_TRACK_NUMBER_ID: u32 = 0x89u32
+pub const CHAPTER_DISPLAY_ID: u32 = 0x80u32
+pub const CHAP_STRING_ID: u32 = 0x85u32
+pub const CHAP_LANGUAGE_ID: u32 = 0x437Cu32
+pub const CHAP_LANGUAGE_BCP47_ID: u32 = 0x437Du32
+pub const CHAP_COUNTRY_ID: u32 = 0x437Eu32
+pub const CHAP_PROCESS_ID: u32 = 0x6944u32
+pub const CHAP_PROCESS_CODEC_ID_ID: u32 = 0x6955u32
+pub const CHAP_PROCESS_PRIVATE_ID: u32 = 0x450Du32
+pub const CHAP_PROCESS_COMMAND_ID: u32 = 0x6911u32
+pub const CHAP_PROCESS_TIME_ID: u32 = 0x6922u32
+pub const CHAP_PROCESS_DATA_ID: u32 = 0x6933u32
+pub const TAGS_ID: u32 = 0x1254C367u32
+pub const TAG_ID: u32 = 0x7373u32
+pub const TARGETS_ID: u32 = 0x63C0u32
+pub const TARGET_TYPE_VALUE_ID: u32 = 0x68CAu32
+pub const TARGET_TYPE_ID: u32 = 0x63CAu32
+pub const TAG_TRACK_UID_ID: u32 = 0x63C5u32
+pub const TAG_EDITION_UID_ID: u32 = 0x63C9u32
+pub const TAG_CHAPTER_UID_ID: u32 = 0x63C4u32
+pub const TAG_ATTACHMENT_UID_ID: u32 = 0x63C6u32
+pub const SIMPLE_TAG_ID: u32 = 0x67C8u32
+pub const TAG_NAME_ID: u32 = 0x45A3u32
+pub const TAG_LANGUAGE_ID: u32 = 0x447Au32
+pub const TAG_LANGUAGE_BCP47_ID: u32 = 0x447Bu32
+pub const TAG_DEFAULT_ID: u32 = 0x4484u32
+pub const TAG_DEFAULT_BOGUS_ID: u32 = 0x44B4u32
+pub const TAG_STRING_ID: u32 = 0x4487u32
+pub const TAG_BINARY_ID: u32 = 0x4485u32
+
+pub struct Elt {
+    id: u32,
+    parent: u32,
+    kind: u8,
+    mandatory: bool,
+    unique: bool,
+    disabled_profile: u32,
+    name: str,
+}
+
+pub struct Catalog {
+    elts: Vec<Elt>,
+}
+
+fn e(id: u32, parent: u32, kind: u8, mandatory: bool, unique: bool, disabled: u32, name: str) -> Elt {
+    Elt {
+        id: id,
+        parent: parent,
+        kind: kind,
+        mandatory: mandatory,
+        unique: unique,
+        disabled_profile: disabled,
+        name: name.clone(),
+    }
+}
+
+fn before_v4() -> u32 { PROFILE_MATROSKA_V1 + PROFILE_MATROSKA_V2 + PROFILE_MATROSKA_V3 }
+
+fn except_divx() -> u32 {
+    PROFILE_MATROSKA_V1 + PROFILE_MATROSKA_V2 + PROFILE_MATROSKA_V3 + PROFILE_MATROSKA_V4 + PROFILE_MATROSKA_V5 + PROFILE_WEBM
+}
+
+
+fn mask_v1_divx() -> u32 { PROFILE_MATROSKA_V1 + PROFILE_DIVX }
+
+fn mask_v1_v2_divx() -> u32 { PROFILE_MATROSKA_V1 + PROFILE_MATROSKA_V2 + PROFILE_DIVX }
+
+fn mask_pre_v4_divx() -> u32 { before_v4() + PROFILE_DIVX }
+
+fn mask_v1_divx_webm() -> u32 { PROFILE_MATROSKA_V1 + PROFILE_DIVX + PROFILE_WEBM }
+
+fn mask_v1_v2_divx_webm() -> u32 { PROFILE_MATROSKA_V1 + PROFILE_MATROSKA_V2 + PROFILE_DIVX + PROFILE_WEBM }
+
+fn mask_pre_v4_divx_webm() -> u32 { before_v4() + PROFILE_DIVX + PROFILE_WEBM }
+
+fn mask_through_v4_divx_webm() -> u32 { before_v4() + PROFILE_MATROSKA_V4 + PROFILE_DIVX + PROFILE_WEBM }
+
+fn mask_v5_webm() -> u32 { PROFILE_MATROSKA_V5 + PROFILE_WEBM }
+
+fn mask_v4_v5_webm() -> u32 { PROFILE_MATROSKA_V4 + PROFILE_MATROSKA_V5 + PROFILE_WEBM }
+
+fn mask_v3_v4_v5_webm() -> u32 { PROFILE_MATROSKA_V3 + PROFILE_MATROSKA_V4 + PROFILE_MATROSKA_V5 + PROFILE_WEBM }
+
+fn mask_all() -> u32 { except_divx() + PROFILE_DIVX }
+
+
+fn add_seek(mut v: Vec<Elt>) {
+    v.push(e(SEEK_HEAD_ID, SEGMENT_ID, K_MASTER, false, false, 0, "SeekHead"))
+    v.push(e(SEEK_ID, SEEK_HEAD_ID, K_MASTER, true, false, 0, "Seek"))
+    v.push(e(SEEK_ID_ID, SEEK_ID, K_BINARY, true, true, 0, "SeekID"))
+    v.push(e(SEEK_POSITION_ID, SEEK_ID, K_UINT, true, true, 0, "SeekPosition"))
+}
+
+fn add_info(mut v: Vec<Elt>) {
+    v.push(e(INFO_ID, SEGMENT_ID, K_MASTER, true, false, 0, "Info"))
+    v.push(e(SEGMENT_UUID_ID, INFO_ID, K_BINARY, false, true, PROFILE_WEBM, "SegmentUUID"))
+    v.push(e(SEGMENT_FILENAME_ID, INFO_ID, K_STRING, false, true, PROFILE_WEBM, "SegmentFilename"))
+    v.push(e(PREV_UUID_ID, INFO_ID, K_BINARY, false, true, PROFILE_WEBM, "PrevUUID"))
+    v.push(e(PREV_FILENAME_ID, INFO_ID, K_STRING, false, true, PROFILE_WEBM, "PrevFilename"))
+    v.push(e(NEXT_UUID_ID, INFO_ID, K_BINARY, false, true, PROFILE_WEBM, "NextUUID"))
+    v.push(e(NEXT_FILENAME_ID, INFO_ID, K_STRING, false, true, PROFILE_WEBM, "NextFilename"))
+    v.push(e(SEGMENT_FAMILY_ID, INFO_ID, K_BINARY, false, false, PROFILE_WEBM, "SegmentFamily"))
+    v.push(e(CHAPTER_TRANSLATE_ID, INFO_ID, K_MASTER, false, false, PROFILE_WEBM, "ChapterTranslate"))
+    v.push(e(CHAPTER_TRANSLATE_ID_ID, CHAPTER_TRANSLATE_ID, K_BINARY, true, true, PROFILE_WEBM, "ChapterTranslateID"))
+    v.push(e(CHAPTER_TRANSLATE_CODEC_ID, CHAPTER_TRANSLATE_ID, K_UINT, true, true, PROFILE_WEBM, "ChapterTranslateCodec"))
+    v.push(e(CHAPTER_TRANSLATE_EDITION_UID_ID, CHAPTER_TRANSLATE_ID, K_UINT, false, false, PROFILE_WEBM, "ChapterTranslateEditionUID"))
+    v.push(e(TIMESTAMP_SCALE_ID, INFO_ID, K_UINT, true, true, 0, "TimestampScale"))
+    v.push(e(DURATION_ID, INFO_ID, K_FLOAT, false, true, 0, "Duration"))
+    v.push(e(DATE_UTC_ID, INFO_ID, K_DATE, false, true, 0, "DateUTC"))
+    v.push(e(TITLE_ID, INFO_ID, K_STRING, false, true, 0, "Title"))
+    v.push(e(MUXING_APP_ID, INFO_ID, K_STRING, true, true, 0, "MuxingApp"))
+    v.push(e(WRITING_APP_ID, INFO_ID, K_STRING, true, true, 0, "WritingApp"))
+}
+
+fn add_cluster(mut v: Vec<Elt>) {
+    v.push(e(CLUSTER_ID, SEGMENT_ID, K_MASTER, false, false, 0, "Cluster"))
+    v.push(e(TIMESTAMP_ID, CLUSTER_ID, K_UINT, true, true, 0, "Timestamp"))
+    v.push(e(SILENT_TRACKS_ID, CLUSTER_ID, K_MASTER, false, true, mask_all(), "SilentTracks"))
+    v.push(e(SILENT_TRACK_NUMBER_ID, SILENT_TRACKS_ID, K_UINT, false, false, mask_all(), "SilentTrackNumber"))
+    v.push(e(POSITION_ID, CLUSTER_ID, K_UINT, false, true, mask_v5_webm(), "Position"))
+    v.push(e(PREV_SIZE_ID, CLUSTER_ID, K_UINT, false, true, 0, "PrevSize"))
+    v.push(e(SIMPLE_BLOCK_ID, CLUSTER_ID, K_BINARY, false, false, PROFILE_MATROSKA_V1, "SimpleBlock"))
+    v.push(e(BLOCK_GROUP_ID, CLUSTER_ID, K_MASTER, false, false, 0, "BlockGroup"))
+    v.push(e(BLOCK_ID, BLOCK_GROUP_ID, K_BINARY, true, true, 0, "Block"))
+    v.push(e(BLOCK_VIRTUAL_ID, BLOCK_GROUP_ID, K_BINARY, false, true, mask_all(), "BlockVirtual"))
+    v.push(e(BLOCK_ADDITIONS_ID, BLOCK_GROUP_ID, K_MASTER, false, true, 0, "BlockAdditions"))
+    v.push(e(BLOCK_MORE_ID, BLOCK_ADDITIONS_ID, K_MASTER, true, false, 0, "BlockMore"))
+    v.push(e(BLOCK_ADDITIONAL_ID, BLOCK_MORE_ID, K_BINARY, true, true, 0, "BlockAdditional"))
+    v.push(e(BLOCK_ADD_ID_ID, BLOCK_MORE_ID, K_UINT, true, true, 0, "BlockAddID"))
+    v.push(e(BLOCK_DURATION_ID, BLOCK_GROUP_ID, K_UINT, false, true, 0, "BlockDuration"))
+    v.push(e(REFERENCE_PRIORITY_ID, BLOCK_GROUP_ID, K_UINT, true, true, PROFILE_WEBM, "ReferencePriority"))
+    v.push(e(REFERENCE_BLOCK_ID, BLOCK_GROUP_ID, K_SINT, false, false, 0, "ReferenceBlock"))
+    v.push(e(REFERENCE_VIRTUAL_ID, BLOCK_GROUP_ID, K_SINT, false, true, mask_all(), "ReferenceVirtual"))
+    v.push(e(CODEC_STATE_ID, BLOCK_GROUP_ID, K_BINARY, false, true, mask_v1_divx_webm(), "CodecState"))
+    v.push(e(DISCARD_PADDING_ID, BLOCK_GROUP_ID, K_SINT, false, true, mask_pre_v4_divx(), "DiscardPadding"))
+    v.push(e(SLICES_ID, BLOCK_GROUP_ID, K_MASTER, false, true, mask_all(), "Slices"))
+    v.push(e(TIME_SLICE_ID, SLICES_ID, K_MASTER, false, false, mask_all(), "TimeSlice"))
+    v.push(e(LACE_NUMBER_ID, TIME_SLICE_ID, K_UINT, false, true, mask_all(), "LaceNumber"))
+    v.push(e(FRAME_NUMBER_ID, TIME_SLICE_ID, K_UINT, false, true, mask_all(), "FrameNumber"))
+    v.push(e(BLOCK_ADDITION_ID_ID, TIME_SLICE_ID, K_UINT, false, true, mask_all(), "BlockAdditionID"))
+    v.push(e(DELAY_ID, TIME_SLICE_ID, K_UINT, false, true, mask_all(), "Delay"))
+    v.push(e(SLICE_DURATION_ID, TIME_SLICE_ID, K_UINT, false, true, mask_all(), "SliceDuration"))
+    v.push(e(REFERENCE_FRAME_ID, BLOCK_GROUP_ID, K_MASTER, false, true, except_divx(), "ReferenceFrame"))
+    v.push(e(REFERENCE_OFFSET_ID, REFERENCE_FRAME_ID, K_UINT, true, true, except_divx(), "ReferenceOffset"))
+    v.push(e(REFERENCE_TIMESTAMP_ID, REFERENCE_FRAME_ID, K_UINT, true, true, except_divx(), "ReferenceTimestamp"))
+    v.push(e(ENCRYPTED_BLOCK_ID, CLUSTER_ID, K_BINARY, false, false, mask_all(), "EncryptedBlock"))
+}
+
+fn add_tracks(mut v: Vec<Elt>) {
+    v.push(e(TRACKS_ID, SEGMENT_ID, K_MASTER, false, false, 0, "Tracks"))
+    v.push(e(TRACK_ENTRY_ID, TRACKS_ID, K_MASTER, true, false, 0, "TrackEntry"))
+    v.push(e(TRACK_NUMBER_ID, TRACK_ENTRY_ID, K_UINT, true, true, 0, "TrackNumber"))
+    v.push(e(TRACK_UID_ID, TRACK_ENTRY_ID, K_UINT, true, true, 0, "TrackUID"))
+    v.push(e(TRACK_TYPE_ID, TRACK_ENTRY_ID, K_UINT, true, true, 0, "TrackType"))
+    v.push(e(FLAG_ENABLED_ID, TRACK_ENTRY_ID, K_UINT, true, true, mask_v1_divx(), "FlagEnabled"))
+    v.push(e(FLAG_DEFAULT_ID, TRACK_ENTRY_ID, K_UINT, true, true, 0, "FlagDefault"))
+    v.push(e(FLAG_FORCED_ID, TRACK_ENTRY_ID, K_UINT, true, true, 0, "FlagForced"))
+    v.push(e(FLAG_HEARING_IMPAIRED_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_pre_v4_divx_webm(), "FlagHearingImpaired"))
+    v.push(e(FLAG_VISUAL_IMPAIRED_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_pre_v4_divx_webm(), "FlagVisualImpaired"))
+    v.push(e(FLAG_TEXT_DESCRIPTIONS_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_pre_v4_divx_webm(), "FlagTextDescriptions"))
+    v.push(e(FLAG_ORIGINAL_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_pre_v4_divx_webm(), "FlagOriginal"))
+    v.push(e(FLAG_COMMENTARY_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_pre_v4_divx_webm(), "FlagCommentary"))
+    v.push(e(FLAG_LACING_ID, TRACK_ENTRY_ID, K_UINT, true, true, 0, "FlagLacing"))
+    v.push(e(MIN_CACHE_ID, TRACK_ENTRY_ID, K_UINT, true, true, mask_all(), "MinCache"))
+    v.push(e(MAX_CACHE_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_all(), "MaxCache"))
+    v.push(e(DEFAULT_DURATION_ID, TRACK_ENTRY_ID, K_UINT, false, true, 0, "DefaultDuration"))
+    v.push(e(DEFAULT_DECODED_FIELD_DURATION_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_pre_v4_divx_webm(), "DefaultDecodedFieldDuration"))
+    v.push(e(TRACK_TIMESTAMP_SCALE_ID, TRACK_ENTRY_ID, K_FLOAT, true, true, mask_v4_v5_webm(), "TrackTimestampScale"))
+    v.push(e(TRACK_OFFSET_ID, TRACK_ENTRY_ID, K_SINT, false, true, mask_all(), "TrackOffset"))
+    v.push(e(MAX_BLOCK_ADDITION_ID_ID, TRACK_ENTRY_ID, K_UINT, true, true, PROFILE_WEBM, "MaxBlockAdditionID"))
+    v.push(e(BLOCK_ADDITION_MAPPING_ID, TRACK_ENTRY_ID, K_MASTER, false, false, mask_pre_v4_divx_webm(), "BlockAdditionMapping"))
+    v.push(e(BLOCK_ADD_ID_VALUE_ID, BLOCK_ADDITION_MAPPING_ID, K_UINT, false, true, mask_pre_v4_divx_webm(), "BlockAddIDValue"))
+    v.push(e(BLOCK_ADD_ID_NAME_ID, BLOCK_ADDITION_MAPPING_ID, K_STRING, false, true, mask_pre_v4_divx_webm(), "BlockAddIDName"))
+    v.push(e(BLOCK_ADD_ID_TYPE_ID, BLOCK_ADDITION_MAPPING_ID, K_UINT, true, true, mask_pre_v4_divx_webm(), "BlockAddIDType"))
+    v.push(e(BLOCK_ADD_ID_EXTRA_DATA_ID, BLOCK_ADDITION_MAPPING_ID, K_BINARY, false, true, mask_pre_v4_divx_webm(), "BlockAddIDExtraData"))
+    v.push(e(NAME_ID, TRACK_ENTRY_ID, K_STRING, false, true, 0, "Name"))
+    v.push(e(LANGUAGE_ID, TRACK_ENTRY_ID, K_STRING, true, true, 0, "Language"))
+    v.push(e(LANGUAGE_BCP47_ID, TRACK_ENTRY_ID, K_STRING, false, true, mask_pre_v4_divx_webm(), "LanguageBCP47"))
+    v.push(e(CODEC_ID_ID, TRACK_ENTRY_ID, K_STRING, true, true, 0, "CodecID"))
+    v.push(e(CODEC_PRIVATE_ID, TRACK_ENTRY_ID, K_BINARY, false, true, 0, "CodecPrivate"))
+    v.push(e(CODEC_NAME_ID, TRACK_ENTRY_ID, K_STRING, false, true, 0, "CodecName"))
+    v.push(e(ATTACHMENT_LINK_ID, TRACK_ENTRY_ID, K_UINT, false, true, mask_v4_v5_webm(), "AttachmentLink"))
+    v.push(e(CODEC_SETTINGS_ID, TRACK_ENTRY_ID, K_STRING, false, true, mask_all(), "CodecSettings"))
+    v.push(e(CODEC_INFO_URL_ID, TRACK_ENTRY_ID, K_STRING, false, false, mask_all(), "CodecInfoURL"))
+    v.push(e(CODEC_DOWNLOAD_URL_ID, TRACK_ENTRY_ID, K_STRING, false, false, mask_all(), "CodecDownloadURL"))
+    v.push(e(CODEC_DECODE_ALL_ID, TRACK_ENTRY_ID, K_UINT, true, true, mask_all(), "CodecDecodeAll"))
+    v.push(e(TRACK_OVERLAY_ID, TRACK_ENTRY_ID, K_UINT, false, false, mask_all(), "TrackOverlay"))
+    v.push(e(CODEC_DELAY_ID, TRACK_ENTRY_ID, K_UINT, true, true, mask_pre_v4_divx(), "CodecDelay"))
+    v.push(e(SEEK_PRE_ROLL_ID, TRACK_ENTRY_ID, K_UINT, true, true, mask_pre_v4_divx(), "SeekPreRoll"))
+    v.push(e(TRACK_TRANSLATE_ID, TRACK_ENTRY_ID, K_MASTER, false, false, PROFILE_WEBM, "TrackTranslate"))
+    v.push(e(TRACK_TRANSLATE_TRACK_ID_ID, TRACK_TRANSLATE_ID, K_BINARY, true, true, PROFILE_WEBM, "TrackTranslateTrackID"))
+    v.push(e(TRACK_TRANSLATE_CODEC_ID, TRACK_TRANSLATE_ID, K_UINT, true, true, PROFILE_WEBM, "TrackTranslateCodec"))
+    v.push(e(TRACK_TRANSLATE_EDITION_UID_ID, TRACK_TRANSLATE_ID, K_UINT, false, false, PROFILE_WEBM, "TrackTranslateEditionUID"))
+    v.push(e(VIDEO_ID, TRACK_ENTRY_ID, K_MASTER, false, true, 0, "Video"))
+    v.push(e(FLAG_INTERLACED_ID, VIDEO_ID, K_UINT, true, true, mask_v1_divx(), "FlagInterlaced"))
+    v.push(e(FIELD_ORDER_ID, VIDEO_ID, K_UINT, true, true, mask_pre_v4_divx_webm(), "FieldOrder"))
+    v.push(e(STEREO_MODE_ID, VIDEO_ID, K_UINT, true, true, mask_v1_v2_divx(), "StereoMode"))
+    v.push(e(ALPHA_MODE_ID, VIDEO_ID, K_UINT, true, true, mask_v1_v2_divx(), "AlphaMode"))
+    v.push(e(OLD_STEREO_MODE_ID, VIDEO_ID, K_UINT, false, true, mask_v3_v4_v5_webm(), "OldStereoMode"))
+    v.push(e(PIXEL_WIDTH_ID, VIDEO_ID, K_UINT, true, true, 0, "PixelWidth"))
+    v.push(e(PIXEL_HEIGHT_ID, VIDEO_ID, K_UINT, true, true, 0, "PixelHeight"))
+    v.push(e(PIXEL_CROP_BOTTOM_ID, VIDEO_ID, K_UINT, true, true, 0, "PixelCropBottom"))
+    v.push(e(PIXEL_CROP_TOP_ID, VIDEO_ID, K_UINT, true, true, 0, "PixelCropTop"))
+    v.push(e(PIXEL_CROP_LEFT_ID, VIDEO_ID, K_UINT, true, true, 0, "PixelCropLeft"))
+    v.push(e(PIXEL_CROP_RIGHT_ID, VIDEO_ID, K_UINT, true, true, 0, "PixelCropRight"))
+    v.push(e(DISPLAY_WIDTH_ID, VIDEO_ID, K_UINT, false, true, 0, "DisplayWidth"))
+    v.push(e(DISPLAY_HEIGHT_ID, VIDEO_ID, K_UINT, false, true, 0, "DisplayHeight"))
+    v.push(e(DISPLAY_UNIT_ID, VIDEO_ID, K_UINT, true, true, 0, "DisplayUnit"))
+    v.push(e(ASPECT_RATIO_TYPE_ID, VIDEO_ID, K_UINT, false, true, mask_all(), "AspectRatioType"))
+    v.push(e(UNCOMPRESSED_FOURCC_ID, VIDEO_ID, K_BINARY, false, true, PROFILE_WEBM, "UncompressedFourCC"))
+    v.push(e(GAMMA_VALUE_ID, VIDEO_ID, K_FLOAT, false, true, mask_all(), "GammaValue"))
+    v.push(e(FRAME_RATE_ID, VIDEO_ID, K_FLOAT, false, true, mask_all(), "FrameRate"))
+    v.push(e(COLOUR_ID, VIDEO_ID, K_MASTER, false, true, mask_pre_v4_divx(), "Colour"))
+    v.push(e(MATRIX_COEFFICIENTS_ID, COLOUR_ID, K_UINT, true, true, mask_pre_v4_divx(), "MatrixCoefficients"))
+    v.push(e(BITS_PER_CHANNEL_ID, COLOUR_ID, K_UINT, true, true, mask_pre_v4_divx(), "BitsPerChannel"))
+    v.push(e(CHROMA_SUBSAMPLING_HORZ_ID, COLOUR_ID, K_UINT, false, true, mask_pre_v4_divx(), "ChromaSubsamplingHorz"))
+    v.push(e(CHROMA_SUBSAMPLING_VERT_ID, COLOUR_ID, K_UINT, false, true, mask_pre_v4_divx(), "ChromaSubsamplingVert"))
+    v.push(e(CB_SUBSAMPLING_HORZ_ID, COLOUR_ID, K_UINT, false, true, mask_pre_v4_divx(), "CbSubsamplingHorz"))
+    v.push(e(CB_SUBSAMPLING_VERT_ID, COLOUR_ID, K_UINT, false, true, mask_pre_v4_divx(), "CbSubsamplingVert"))
+    v.push(e(CHROMA_SITING_HORZ_ID, COLOUR_ID, K_UINT, true, true, mask_pre_v4_divx(), "ChromaSitingHorz"))
+    v.push(e(CHROMA_SITING_VERT_ID, COLOUR_ID, K_UINT, true, true, mask_pre_v4_divx(), "ChromaSitingVert"))
+    v.push(e(RANGE_ID, COLOUR_ID, K_UINT, true, true, mask_pre_v4_divx(), "Range"))
+    v.push(e(TRANSFER_CHARACTERISTICS_ID, COLOUR_ID, K_UINT, true, true, mask_pre_v4_divx(), "TransferCharacteristics"))
+    v.push(e(PRIMARIES_ID, COLOUR_ID, K_UINT, true, true, mask_pre_v4_divx(), "Primaries"))
+    v.push(e(MAX_CLL_ID, COLOUR_ID, K_UINT, false, true, mask_pre_v4_divx(), "MaxCLL"))
+    v.push(e(MAX_FALL_ID, COLOUR_ID, K_UINT, false, true, mask_pre_v4_divx(), "MaxFALL"))
+    v.push(e(MASTERING_METADATA_ID, COLOUR_ID, K_MASTER, false, true, mask_pre_v4_divx(), "MasteringMetadata"))
+    v.push(e(PRIMARY_R_CHROMATICITY_X_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "PrimaryRChromaticityX"))
+    v.push(e(PRIMARY_R_CHROMATICITY_Y_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "PrimaryRChromaticityY"))
+    v.push(e(PRIMARY_G_CHROMATICITY_X_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "PrimaryGChromaticityX"))
+    v.push(e(PRIMARY_G_CHROMATICITY_Y_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "PrimaryGChromaticityY"))
+    v.push(e(PRIMARY_B_CHROMATICITY_X_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "PrimaryBChromaticityX"))
+    v.push(e(PRIMARY_B_CHROMATICITY_Y_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "PrimaryBChromaticityY"))
+    v.push(e(WHITE_POINT_CHROMATICITY_X_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "WhitePointChromaticityX"))
+    v.push(e(WHITE_POINT_CHROMATICITY_Y_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "WhitePointChromaticityY"))
+    v.push(e(LUMINANCE_MAX_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "LuminanceMax"))
+    v.push(e(LUMINANCE_MIN_ID, MASTERING_METADATA_ID, K_FLOAT, false, true, mask_pre_v4_divx(), "LuminanceMin"))
+    v.push(e(PROJECTION_ID, VIDEO_ID, K_MASTER, false, true, mask_pre_v4_divx(), "Projection"))
+    v.push(e(PROJECTION_TYPE_ID, PROJECTION_ID, K_UINT, true, true, mask_pre_v4_divx(), "ProjectionType"))
+    v.push(e(PROJECTION_PRIVATE_ID, PROJECTION_ID, K_BINARY, false, true, mask_pre_v4_divx(), "ProjectionPrivate"))
+    v.push(e(PROJECTION_POSE_YAW_ID, PROJECTION_ID, K_FLOAT, true, true, mask_pre_v4_divx(), "ProjectionPoseYaw"))
+    v.push(e(PROJECTION_POSE_PITCH_ID, PROJECTION_ID, K_FLOAT, true, true, mask_pre_v4_divx(), "ProjectionPosePitch"))
+    v.push(e(PROJECTION_POSE_ROLL_ID, PROJECTION_ID, K_FLOAT, true, true, mask_pre_v4_divx(), "ProjectionPoseRoll"))
+    v.push(e(AUDIO_ID, TRACK_ENTRY_ID, K_MASTER, false, true, 0, "Audio"))
+    v.push(e(SAMPLING_FREQUENCY_ID, AUDIO_ID, K_FLOAT, true, true, 0, "SamplingFrequency"))
+    v.push(e(OUTPUT_SAMPLING_FREQUENCY_ID, AUDIO_ID, K_FLOAT, false, true, 0, "OutputSamplingFrequency"))
+    v.push(e(CHANNELS_ID, AUDIO_ID, K_UINT, true, true, 0, "Channels"))
+    v.push(e(CHANNEL_POSITIONS_ID, AUDIO_ID, K_BINARY, false, true, mask_all(), "ChannelPositions"))
+    v.push(e(BIT_DEPTH_ID, AUDIO_ID, K_UINT, false, true, 0, "BitDepth"))
+    v.push(e(EMPHASIS_ID, AUDIO_ID, K_UINT, true, true, mask_through_v4_divx_webm(), "Emphasis"))
+    v.push(e(TRACK_OPERATION_ID, TRACK_ENTRY_ID, K_MASTER, false, true, mask_v1_v2_divx_webm(), "TrackOperation"))
+    v.push(e(TRACK_COMBINE_PLANES_ID, TRACK_OPERATION_ID, K_MASTER, false, true, mask_v1_v2_divx_webm(), "TrackCombinePlanes"))
+    v.push(e(TRACK_PLANE_ID, TRACK_COMBINE_PLANES_ID, K_MASTER, true, false, mask_v1_v2_divx_webm(), "TrackPlane"))
+    v.push(e(TRACK_PLANE_UID_ID, TRACK_PLANE_ID, K_UINT, true, true, mask_v1_v2_divx_webm(), "TrackPlaneUID"))
+    v.push(e(TRACK_PLANE_TYPE_ID, TRACK_PLANE_ID, K_UINT, true, true, mask_v1_v2_divx_webm(), "TrackPlaneType"))
+    v.push(e(TRACK_JOIN_BLOCKS_ID, TRACK_OPERATION_ID, K_MASTER, false, true, mask_v1_v2_divx_webm(), "TrackJoinBlocks"))
+    v.push(e(TRACK_JOIN_UID_ID, TRACK_JOIN_BLOCKS_ID, K_UINT, true, false, mask_v1_v2_divx_webm(), "TrackJoinUID"))
+    v.push(e(TRICK_TRACK_UID_ID, TRACK_ENTRY_ID, K_UINT, false, true, except_divx(), "TrickTrackUID"))
+    v.push(e(TRICK_TRACK_SEGMENT_UID_ID, TRACK_ENTRY_ID, K_BINARY, false, true, except_divx(), "TrickTrackSegmentUID"))
+    v.push(e(TRICK_TRACK_FLAG_ID, TRACK_ENTRY_ID, K_UINT, false, true, except_divx(), "TrickTrackFlag"))
+    v.push(e(TRICK_MASTER_TRACK_UID_ID, TRACK_ENTRY_ID, K_UINT, false, true, except_divx(), "TrickMasterTrackUID"))
+    v.push(e(TRICK_MASTER_TRACK_SEGMENT_UID_ID, TRACK_ENTRY_ID, K_BINARY, false, true, except_divx(), "TrickMasterTrackSegmentUID"))
+    v.push(e(CONTENT_ENCODINGS_ID, TRACK_ENTRY_ID, K_MASTER, false, true, 0, "ContentEncodings"))
+    v.push(e(CONTENT_ENCODING_ID, CONTENT_ENCODINGS_ID, K_MASTER, true, false, 0, "ContentEncoding"))
+    v.push(e(CONTENT_ENCODING_ORDER_ID, CONTENT_ENCODING_ID, K_UINT, true, true, 0, "ContentEncodingOrder"))
+    v.push(e(CONTENT_ENCODING_SCOPE_ID, CONTENT_ENCODING_ID, K_UINT, true, true, 0, "ContentEncodingScope"))
+    v.push(e(CONTENT_ENCODING_TYPE_ID, CONTENT_ENCODING_ID, K_UINT, true, true, 0, "ContentEncodingType"))
+    v.push(e(CONTENT_COMPRESSION_ID, CONTENT_ENCODING_ID, K_MASTER, false, true, PROFILE_WEBM, "ContentCompression"))
+    v.push(e(CONTENT_COMP_ALGO_ID, CONTENT_COMPRESSION_ID, K_UINT, true, true, PROFILE_WEBM, "ContentCompAlgo"))
+    v.push(e(CONTENT_COMP_SETTINGS_ID, CONTENT_COMPRESSION_ID, K_BINARY, false, true, PROFILE_WEBM, "ContentCompSettings"))
+    v.push(e(CONTENT_ENCRYPTION_ID, CONTENT_ENCODING_ID, K_MASTER, false, true, 0, "ContentEncryption"))
+    v.push(e(CONTENT_ENC_ALGO_ID, CONTENT_ENCRYPTION_ID, K_UINT, true, true, 0, "ContentEncAlgo"))
+    v.push(e(CONTENT_ENC_KEY_ID_ID, CONTENT_ENCRYPTION_ID, K_BINARY, false, true, 0, "ContentEncKeyID"))
+    v.push(e(CONTENT_ENC_AES_SETTINGS_ID, CONTENT_ENCRYPTION_ID, K_MASTER, false, true, mask_pre_v4_divx(), "ContentEncAESSettings"))
+    v.push(e(AES_SETTINGS_CIPHER_MODE_ID, CONTENT_ENC_AES_SETTINGS_ID, K_UINT, true, true, mask_pre_v4_divx(), "AESSettingsCipherMode"))
+    v.push(e(CONTENT_SIGNATURE_ID, CONTENT_ENCRYPTION_ID, K_BINARY, false, true, mask_all(), "ContentSignature"))
+    v.push(e(CONTENT_SIG_KEY_ID_ID, CONTENT_ENCRYPTION_ID, K_BINARY, false, true, mask_all(), "ContentSigKeyID"))
+    v.push(e(CONTENT_SIG_ALGO_ID, CONTENT_ENCRYPTION_ID, K_UINT, false, true, mask_all(), "ContentSigAlgo"))
+    v.push(e(CONTENT_SIG_HASH_ALGO_ID, CONTENT_ENCRYPTION_ID, K_UINT, false, true, mask_all(), "ContentSigHashAlgo"))
+}
+
+fn add_cues(mut v: Vec<Elt>) {
+    v.push(e(CUES_ID, SEGMENT_ID, K_MASTER, false, true, 0, "Cues"))
+    v.push(e(CUE_POINT_ID, CUES_ID, K_MASTER, true, false, 0, "CuePoint"))
+    v.push(e(CUE_TIME_ID, CUE_POINT_ID, K_UINT, true, true, 0, "CueTime"))
+    v.push(e(CUE_TRACK_POSITIONS_ID, CUE_POINT_ID, K_MASTER, true, false, 0, "CueTrackPositions"))
+    v.push(e(CUE_TRACK_ID, CUE_TRACK_POSITIONS_ID, K_UINT, true, true, 0, "CueTrack"))
+    v.push(e(CUE_CLUSTER_POSITION_ID, CUE_TRACK_POSITIONS_ID, K_UINT, true, true, 0, "CueClusterPosition"))
+    v.push(e(CUE_RELATIVE_POSITION_ID, CUE_TRACK_POSITIONS_ID, K_UINT, false, true, mask_pre_v4_divx(), "CueRelativePosition"))
+    v.push(e(CUE_DURATION_ID, CUE_TRACK_POSITIONS_ID, K_UINT, false, true, mask_pre_v4_divx(), "CueDuration"))
+    v.push(e(CUE_BLOCK_NUMBER_ID, CUE_TRACK_POSITIONS_ID, K_UINT, false, true, 0, "CueBlockNumber"))
+    v.push(e(CUE_CODEC_STATE_ID, CUE_TRACK_POSITIONS_ID, K_UINT, true, true, mask_v1_divx_webm(), "CueCodecState"))
+    v.push(e(CUE_REFERENCE_ID, CUE_TRACK_POSITIONS_ID, K_MASTER, false, false, mask_v1_divx_webm(), "CueReference"))
+    v.push(e(CUE_REF_TIME_ID, CUE_REFERENCE_ID, K_UINT, true, true, mask_v1_divx_webm(), "CueRefTime"))
+    v.push(e(CUE_REF_CLUSTER_ID, CUE_REFERENCE_ID, K_UINT, true, true, mask_all(), "CueRefCluster"))
+    v.push(e(CUE_REF_NUMBER_ID, CUE_REFERENCE_ID, K_UINT, false, true, mask_all(), "CueRefNumber"))
+    v.push(e(CUE_REF_CODEC_STATE_ID, CUE_REFERENCE_ID, K_UINT, false, true, mask_all(), "CueRefCodecState"))
+}
+
+fn add_attachments(mut v: Vec<Elt>) {
+    v.push(e(ATTACHMENTS_ID, SEGMENT_ID, K_MASTER, false, true, PROFILE_WEBM, "Attachments"))
+    v.push(e(ATTACHED_FILE_ID, ATTACHMENTS_ID, K_MASTER, true, false, PROFILE_WEBM, "AttachedFile"))
+    v.push(e(FILE_DESCRIPTION_ID, ATTACHED_FILE_ID, K_STRING, false, true, PROFILE_WEBM, "FileDescription"))
+    v.push(e(FILE_NAME_ID, ATTACHED_FILE_ID, K_STRING, true, true, PROFILE_WEBM, "FileName"))
+    v.push(e(FILE_MEDIA_TYPE_ID, ATTACHED_FILE_ID, K_STRING, true, true, PROFILE_WEBM, "FileMediaType"))
+    v.push(e(FILE_DATA_ID, ATTACHED_FILE_ID, K_BINARY, true, true, PROFILE_WEBM, "FileData"))
+    v.push(e(FILE_UID_ID, ATTACHED_FILE_ID, K_UINT, true, true, PROFILE_WEBM, "FileUID"))
+    v.push(e(FILE_REFERRAL_ID, ATTACHED_FILE_ID, K_BINARY, false, true, mask_all(), "FileReferral"))
+    v.push(e(FILE_USED_START_TIME_ID, ATTACHED_FILE_ID, K_UINT, false, true, except_divx(), "FileUsedStartTime"))
+    v.push(e(FILE_USED_END_TIME_ID, ATTACHED_FILE_ID, K_UINT, false, true, except_divx(), "FileUsedEndTime"))
+}
+
+fn add_chapters(mut v: Vec<Elt>) {
+    v.push(e(CHAPTERS_ID, SEGMENT_ID, K_MASTER, false, false, 0, "Chapters"))
+    v.push(e(EDITION_ENTRY_ID, CHAPTERS_ID, K_MASTER, true, false, 0, "EditionEntry"))
+    v.push(e(EDITION_UID_ID, EDITION_ENTRY_ID, K_UINT, false, true, PROFILE_WEBM, "EditionUID"))
+    v.push(e(EDITION_FLAG_HIDDEN_ID, EDITION_ENTRY_ID, K_UINT, true, true, PROFILE_WEBM, "EditionFlagHidden"))
+    v.push(e(EDITION_FLAG_DEFAULT_ID, EDITION_ENTRY_ID, K_UINT, true, true, PROFILE_WEBM, "EditionFlagDefault"))
+    v.push(e(EDITION_FLAG_ORDERED_ID, EDITION_ENTRY_ID, K_UINT, true, true, PROFILE_WEBM, "EditionFlagOrdered"))
+    v.push(e(EDITION_DISPLAY_ID, EDITION_ENTRY_ID, K_MASTER, false, false, mask_through_v4_divx_webm(), "EditionDisplay"))
+    v.push(e(EDITION_STRING_ID, EDITION_DISPLAY_ID, K_STRING, true, true, mask_through_v4_divx_webm(), "EditionString"))
+    v.push(e(EDITION_LANGUAGE_IETF_ID, EDITION_DISPLAY_ID, K_STRING, false, false, mask_through_v4_divx_webm(), "EditionLanguageIETF"))
+    v.push(e(CHAPTER_ATOM_ID, EDITION_ENTRY_ID, K_MASTER, true, false, 0, "ChapterAtom"))
+    v.push(e(CHAPTER_UID_ID, CHAPTER_ATOM_ID, K_UINT, true, true, 0, "ChapterUID"))
+    v.push(e(CHAPTER_STRING_UID_ID, CHAPTER_ATOM_ID, K_STRING, false, true, mask_v1_v2_divx(), "ChapterStringUID"))
+    v.push(e(CHAPTER_TIME_START_ID, CHAPTER_ATOM_ID, K_UINT, true, true, 0, "ChapterTimeStart"))
+    v.push(e(CHAPTER_TIME_END_ID, CHAPTER_ATOM_ID, K_UINT, false, true, 0, "ChapterTimeEnd"))
+    v.push(e(CHAPTER_FLAG_HIDDEN_ID, CHAPTER_ATOM_ID, K_UINT, true, true, PROFILE_WEBM, "ChapterFlagHidden"))
+    v.push(e(CHAPTER_FLAG_ENABLED_ID, CHAPTER_ATOM_ID, K_UINT, true, true, PROFILE_WEBM, "ChapterFlagEnabled"))
+    v.push(e(CHAPTER_SEGMENT_UUID_ID, CHAPTER_ATOM_ID, K_BINARY, false, true, PROFILE_WEBM, "ChapterSegmentUUID"))
+    v.push(e(CHAPTER_SKIP_TYPE_ID, CHAPTER_ATOM_ID, K_UINT, false, true, mask_through_v4_divx_webm(), "ChapterSkipType"))
+    v.push(e(CHAPTER_SEGMENT_EDITION_UID_ID, CHAPTER_ATOM_ID, K_UINT, false, true, PROFILE_WEBM, "ChapterSegmentEditionUID"))
+    v.push(e(CHAPTER_PHYSICAL_EQUIV_ID, CHAPTER_ATOM_ID, K_UINT, false, true, PROFILE_WEBM, "ChapterPhysicalEquiv"))
+    v.push(e(CHAPTER_TRACK_ID, CHAPTER_ATOM_ID, K_MASTER, false, true, PROFILE_WEBM, "ChapterTrack"))
+    v.push(e(CHAPTER_TRACK_NUMBER_ID, CHAPTER_TRACK_ID, K_UINT, true, false, PROFILE_WEBM, "ChapterTrackNumber"))
+    v.push(e(CHAPTER_DISPLAY_ID, CHAPTER_ATOM_ID, K_MASTER, false, false, 0, "ChapterDisplay"))
+    v.push(e(CHAP_STRING_ID, CHAPTER_DISPLAY_ID, K_STRING, true, true, 0, "ChapString"))
+    v.push(e(CHAP_LANGUAGE_ID, CHAPTER_DISPLAY_ID, K_STRING, true, false, 0, "ChapLanguage"))
+    v.push(e(CHAP_LANGUAGE_BCP47_ID, CHAPTER_DISPLAY_ID, K_STRING, false, false, mask_pre_v4_divx_webm(), "ChapLanguageBCP47"))
+    v.push(e(CHAP_COUNTRY_ID, CHAPTER_DISPLAY_ID, K_STRING, false, false, 0, "ChapCountry"))
+    v.push(e(CHAP_PROCESS_ID, CHAPTER_ATOM_ID, K_MASTER, false, false, PROFILE_WEBM, "ChapProcess"))
+    v.push(e(CHAP_PROCESS_CODEC_ID_ID, CHAP_PROCESS_ID, K_UINT, true, true, PROFILE_WEBM, "ChapProcessCodecID"))
+    v.push(e(CHAP_PROCESS_PRIVATE_ID, CHAP_PROCESS_ID, K_BINARY, false, true, PROFILE_WEBM, "ChapProcessPrivate"))
+    v.push(e(CHAP_PROCESS_COMMAND_ID, CHAP_PROCESS_ID, K_MASTER, false, false, PROFILE_WEBM, "ChapProcessCommand"))
+    v.push(e(CHAP_PROCESS_TIME_ID, CHAP_PROCESS_COMMAND_ID, K_UINT, true, true, PROFILE_WEBM, "ChapProcessTime"))
+    v.push(e(CHAP_PROCESS_DATA_ID, CHAP_PROCESS_COMMAND_ID, K_BINARY, true, true, PROFILE_WEBM, "ChapProcessData"))
+}
+
+fn add_tags(mut v: Vec<Elt>) {
+    v.push(e(TAGS_ID, SEGMENT_ID, K_MASTER, false, false, 0, "Tags"))
+    v.push(e(TAG_ID, TAGS_ID, K_MASTER, true, false, 0, "Tag"))
+    v.push(e(TARGETS_ID, TAG_ID, K_MASTER, true, true, 0, "Targets"))
+    v.push(e(TARGET_TYPE_VALUE_ID, TARGETS_ID, K_UINT, true, true, 0, "TargetTypeValue"))
+    v.push(e(TARGET_TYPE_ID, TARGETS_ID, K_STRING, false, true, 0, "TargetType"))
+    v.push(e(TAG_TRACK_UID_ID, TARGETS_ID, K_UINT, false, false, 0, "TagTrackUID"))
+    v.push(e(TAG_EDITION_UID_ID, TARGETS_ID, K_UINT, false, false, PROFILE_WEBM, "TagEditionUID"))
+    v.push(e(TAG_CHAPTER_UID_ID, TARGETS_ID, K_UINT, false, false, PROFILE_WEBM, "TagChapterUID"))
+    v.push(e(TAG_ATTACHMENT_UID_ID, TARGETS_ID, K_UINT, false, false, PROFILE_WEBM, "TagAttachmentUID"))
+    v.push(e(SIMPLE_TAG_ID, TAG_ID, K_MASTER, true, false, 0, "SimpleTag"))
+    v.push(e(TAG_NAME_ID, SIMPLE_TAG_ID, K_STRING, true, true, 0, "TagName"))
+    v.push(e(TAG_LANGUAGE_ID, SIMPLE_TAG_ID, K_STRING, true, true, 0, "TagLanguage"))
+    v.push(e(TAG_LANGUAGE_BCP47_ID, SIMPLE_TAG_ID, K_STRING, false, true, mask_pre_v4_divx_webm(), "TagLanguageBCP47"))
+    v.push(e(TAG_DEFAULT_ID, SIMPLE_TAG_ID, K_UINT, true, true, 0, "TagDefault"))
+    v.push(e(TAG_DEFAULT_BOGUS_ID, SIMPLE_TAG_ID, K_UINT, true, true, mask_all(), "TagDefaultBogus"))
+    v.push(e(TAG_STRING_ID, SIMPLE_TAG_ID, K_STRING, false, true, 0, "TagString"))
+    v.push(e(TAG_BINARY_ID, SIMPLE_TAG_ID, K_BINARY, false, true, 0, "TagBinary"))
+}
+
+pub fn all_elements() -> Vec<Elt> {
+    let v: Vec<Elt> = []
+    v.push(e(SEGMENT_ID, 0, K_MASTER, true, true, 0, "Segment"))
+    add_seek(mut v)
+    add_info(mut v)
+    add_cluster(mut v)
+    add_tracks(mut v)
+    add_cues(mut v)
+    add_attachments(mut v)
+    add_chapters(mut v)
+    add_tags(mut v)
+    v
+}
+
+pub fn Catalog.new() -> Catalog {
+    Catalog { elts: all_elements() }
+}
+
+pub fn Catalog.find(cat: Catalog, id: u32) -> Option<Elt> {
+    let i = 0
+    while i < cat.elts.len() {
+        if cat.elts[i].id == id {
+            return .Some(cat.elts[i].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn Catalog.children(cat: Catalog, parent: u32) -> Vec<Elt> {
+    let out: Vec<Elt> = []
+    let i = 0
+    while i < cat.elts.len() {
+        if cat.elts[i].parent == parent {
+            out.push(cat.elts[i].clone())
+        }
+        i = i + 1
+    }
+    if parent == CHAPTER_ATOM_ID || parent == SIMPLE_TAG_ID {
+        if Catalog.find(cat, parent) is .Some(self_elt) {
+            out.push(self_elt)
+        }
+    }
+    out
+}
+
+pub fn Catalog.is_child_of(cat: Catalog, parent: u32, id: u32) -> bool {
+    if parent == CHAPTER_ATOM_ID && id == CHAPTER_ATOM_ID {
+        return true
+    }
+    if parent == SIMPLE_TAG_ID && id == SIMPLE_TAG_ID {
+        return true
+    }
+    let i = 0
+    while i < cat.elts.len() {
+        if cat.elts[i].parent == parent && cat.elts[i].id == id {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn Catalog.kind(cat: Catalog, id: u32) -> u8 {
+    if Catalog.find(cat, id) is .Some(elt) {
+        return elt.kind
+    }
+    if id == ebml2.context.EBML_VOID_ID {
+        return ebml2.context.KIND_VOID
+    }
+    if id == ebml2.context.EBML_CRC_ID {
+        return ebml2.context.KIND_CRC
+    }
+    ebml2.context.KIND_DUMMY
+}
+
+pub fn Catalog.name_of(cat: Catalog, id: u32) -> str {
+    if Catalog.find(cat, id) is .Some(elt) {
+        return elt.name.clone()
+    }
+    if id == ebml2.context.EBML_VOID_ID {
+        return "Void"
+    }
+    if id == ebml2.context.EBML_CRC_ID {
+        return "CRC-32"
+    }
+    if id == ebml2.context.EBML_HEAD_ID {
+        return "EBML"
+    }
+    "Dummy"
+}
+
+pub fn Catalog.is_level1(cat: Catalog, id: u32) -> bool {
+    Catalog.is_child_of(cat, SEGMENT_ID, id)
+}
+
+fn semantics_for(all: Vec<Elt>, parent: u32) -> Vec<ebml2.context.Semantic> {
+    let out: Vec<ebml2.context.Semantic> = []
+    let i = 0
+    while i < all.len() {
+        if all[i].parent == parent {
+            out.push(ebml2.context.Semantic {
+                id: all[i].id,
+                kind: all[i].kind,
+                mandatory: all[i].mandatory,
+                unique: all[i].unique,
+                disabled_profile: all[i].disabled_profile,
+            })
+        }
+        i = i + 1
+    }
+    if parent == CHAPTER_ATOM_ID || parent == SIMPLE_TAG_ID {
+        let j = 0
+        while j < all.len() {
+            if all[j].id == parent {
+                out.push(ebml2.context.Semantic {
+                    id: all[j].id,
+                    kind: all[j].kind,
+                    mandatory: false,
+                    unique: false,
+                    disabled_profile: all[j].disabled_profile,
+                })
+            }
+            j = j + 1
+        }
+    }
+    out
+}
+
+/// Register every Matroska element so `ebml2` kind lookup sees leaves and masters.
+/// The registry owns the child lists it stores. Refs #46.
+pub fn register_matroska(mut reg: ebml2.context.Registry) {
+    let all = all_elements()
+    let i = 0
+    while i < all.len() {
+        let kids = semantics_for(all.clone(), all[i].id)
+        ebml2.context.Registry.register(mut reg, all[i].id, all[i].kind, move kids)
+        i = i + 1
+    }
+}
+
+pub fn default_uint(id: u32) -> Option<u64> {
+    if id == TIMESTAMP_SCALE_ID { .Some(1000000) }
+    else if id == FLAG_ENABLED_ID { .Some(1) }
+    else if id == FLAG_DEFAULT_ID { .Some(1) }
+    else if id == FLAG_FORCED_ID { .Some(0) }
+    else if id == FLAG_LACING_ID { .Some(1) }
+    else if id == MIN_CACHE_ID { .Some(0) }
+    else if id == MAX_BLOCK_ADDITION_ID_ID { .Some(0) }
+    else if id == CODEC_DECODE_ALL_ID { .Some(1) }
+    else if id == CODEC_DELAY_ID { .Some(0) }
+    else if id == SEEK_PRE_ROLL_ID { .Some(0) }
+    else if id == FLAG_INTERLACED_ID { .Some(0) }
+    else if id == FIELD_ORDER_ID { .Some(2) }
+    else if id == STEREO_MODE_ID { .Some(0) }
+    else if id == ALPHA_MODE_ID { .Some(0) }
+    else if id == PIXEL_CROP_BOTTOM_ID { .Some(0) }
+    else if id == PIXEL_CROP_TOP_ID { .Some(0) }
+    else if id == PIXEL_CROP_LEFT_ID { .Some(0) }
+    else if id == PIXEL_CROP_RIGHT_ID { .Some(0) }
+    else if id == DISPLAY_UNIT_ID { .Some(0) }
+    else if id == ASPECT_RATIO_TYPE_ID { .Some(0) }
+    else if id == CHANNELS_ID { .Some(1) }
+    else if id == EMPHASIS_ID { .Some(0) }
+    else if id == CONTENT_ENCODING_ORDER_ID { .Some(0) }
+    else if id == CONTENT_ENCODING_SCOPE_ID { .Some(1) }
+    else if id == CONTENT_ENCODING_TYPE_ID { .Some(0) }
+    else if id == CONTENT_COMP_ALGO_ID { .Some(0) }
+    else if id == CONTENT_ENC_ALGO_ID { .Some(0) }
+    else if id == CONTENT_SIG_ALGO_ID { .Some(0) }
+    else if id == CONTENT_SIG_HASH_ALGO_ID { .Some(0) }
+    else if id == BLOCK_ADD_ID_ID { .Some(1) }
+    else if id == REFERENCE_PRIORITY_ID { .Some(0) }
+    else if id == FRAME_NUMBER_ID { .Some(0) }
+    else if id == BLOCK_ADDITION_ID_ID { .Some(0) }
+    else if id == DELAY_ID { .Some(0) }
+    else if id == SLICE_DURATION_ID { .Some(0) }
+    else if id == EDITION_FLAG_HIDDEN_ID { .Some(0) }
+    else if id == EDITION_FLAG_DEFAULT_ID { .Some(0) }
+    else if id == EDITION_FLAG_ORDERED_ID { .Some(0) }
+    else if id == CHAPTER_FLAG_HIDDEN_ID { .Some(0) }
+    else if id == CHAPTER_FLAG_ENABLED_ID { .Some(1) }
+    else if id == CHAP_PROCESS_CODEC_ID_ID { .Some(0) }
+    else if id == TARGET_TYPE_VALUE_ID { .Some(50) }
+    else if id == TAG_TRACK_UID_ID { .Some(0) }
+    else if id == TAG_EDITION_UID_ID { .Some(0) }
+    else if id == TAG_CHAPTER_UID_ID { .Some(0) }
+    else if id == TAG_ATTACHMENT_UID_ID { .Some(0) }
+    else if id == TAG_DEFAULT_ID { .Some(1) }
+    else if id == TAG_DEFAULT_BOGUS_ID { .Some(1) }
+    else if id == TRICK_TRACK_FLAG_ID { .Some(0) }
+    else if id == CUE_CODEC_STATE_ID { .Some(0) }
+    else if id == CUE_REF_NUMBER_ID { .Some(1) }
+    else if id == CUE_REF_CODEC_STATE_ID { .Some(0) }
+    else if id == MATRIX_COEFFICIENTS_ID { .Some(2) }
+    else if id == BITS_PER_CHANNEL_ID { .Some(0) }
+    else if id == CHROMA_SITING_HORZ_ID { .Some(0) }
+    else if id == CHROMA_SITING_VERT_ID { .Some(0) }
+    else if id == RANGE_ID { .Some(0) }
+    else if id == TRANSFER_CHARACTERISTICS_ID { .Some(2) }
+    else if id == PRIMARIES_ID { .Some(2) }
+    else if id == PROJECTION_TYPE_ID { .Some(0) }
+    else if id == BLOCK_ADD_ID_TYPE_ID { .Some(0) }
+    else if id == TRACK_OFFSET_ID { .Some(0) }
+    else { .None }
+}
+
+pub fn default_string(id: u32) -> Option<str> {
+    if id == LANGUAGE_ID { .Some("eng") }
+    else if id == CHAP_LANGUAGE_ID { .Some("eng") }
+    else if id == TAG_LANGUAGE_ID { .Some("und") }
+    else { .None }
+}
+
+pub fn default_float_whole(id: u32) -> Option<u64> {
+    if id == SAMPLING_FREQUENCY_ID { .Some(8000) }
+    else if id == TRACK_TIMESTAMP_SCALE_ID { .Some(1) }
+    else if id == PROJECTION_POSE_YAW_ID { .Some(0) }
+    else if id == PROJECTION_POSE_PITCH_ID { .Some(0) }
+    else if id == PROJECTION_POSE_ROLL_ID { .Some(0) }
+    else { .None }
+}
+
+pub fn profile_from_doctype(doc_type: str, version: u64) -> u32 {
+    if doc_type == "webm" {
+        PROFILE_WEBM
+    } else if doc_type == "divx" {
+        PROFILE_DIVX
+    } else if version <= 1 {
+        PROFILE_MATROSKA_V1
+    } else if version == 2 {
+        PROFILE_MATROSKA_V2
+    } else if version == 3 {
+        PROFILE_MATROSKA_V3
+    } else if version == 4 {
+        PROFILE_MATROSKA_V4
+    } else {
+        PROFILE_MATROSKA_V5
+    }
+}
+
+pub fn profile_label(profile: u32) -> str {
+    if profile == PROFILE_WEBM { "WebM" }
+    else if profile == PROFILE_DIVX { "DivX" }
+    else if profile == PROFILE_MATROSKA_V1 { "MatroskaV1" }
+    else if profile == PROFILE_MATROSKA_V2 { "MatroskaV2" }
+    else if profile == PROFILE_MATROSKA_V3 { "MatroskaV3" }
+    else if profile == PROFILE_MATROSKA_V4 { "MatroskaV4" }
+    else if profile == PROFILE_MATROSKA_V5 { "MatroskaV5" }
+    else { "Unknown" }
+}
+
+fn has_id(kids: Vec<Elt>, id: u32) -> bool {
+    let i = 0
+    while i < kids.len() {
+        if kids[i].id == id {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+test "kind numbers match ebml2" {
+    assert K_MASTER == ebml2.context.KIND_MASTER
+    assert K_UINT == ebml2.context.KIND_UINT
+    assert K_SINT == ebml2.context.KIND_SINT
+    assert K_FLOAT == ebml2.context.KIND_FLOAT
+    assert K_DATE == ebml2.context.KIND_DATE
+    assert K_STRING == ebml2.context.KIND_STRING
+    assert K_BINARY == ebml2.context.KIND_BINARY
+}
+
+test "anchor ids and kinds match libmatroska2" {
+    let cat = Catalog.new()
+    assert cat.elts.len() > 200
+    let segment = Catalog.find(cat, SEGMENT_ID).get()?
+    assert segment.kind == K_MASTER
+    assert segment.name == "Segment"
+    let block_group = Catalog.find(cat, BLOCK_GROUP_ID).get()?
+    assert block_group.id == 0xA0u32
+    assert block_group.kind == K_MASTER
+    let simple = Catalog.find(cat, SIMPLE_BLOCK_ID).get()?
+    assert simple.id == 0xA3u32
+    assert simple.kind == K_BINARY
+    assert (simple.disabled_profile & PROFILE_MATROSKA_V1) != 0
+    assert (simple.disabled_profile & PROFILE_MATROSKA_V2) == 0
+    let encoding = Catalog.find(cat, CONTENT_ENCODING_ID).get()?
+    assert encoding.id == 0x6240u32
+    assert encoding.kind == K_MASTER
+    let cue_pos = Catalog.find(cat, CUE_TRACK_POSITIONS_ID).get()?
+    assert cue_pos.id == 0xB7u32
+    assert cue_pos.kind == K_MASTER
+}
+
+test "segment children cover the level-1 elements mkclean reads" {
+    let kids = Catalog.children(Catalog.new(), SEGMENT_ID)
+    assert has_id(kids, SEEK_HEAD_ID)
+    assert has_id(kids, INFO_ID)
+    assert has_id(kids, CLUSTER_ID)
+    assert has_id(kids, TRACKS_ID)
+    assert has_id(kids, CUES_ID)
+    assert has_id(kids, ATTACHMENTS_ID)
+    assert has_id(kids, CHAPTERS_ID)
+    assert has_id(kids, TAGS_ID)
+    assert kids.len() == 8
+    let info = Catalog.find(Catalog.new(), INFO_ID).get()?
+    assert info.mandatory
+    assert info.unique == false
+    let seek = Catalog.find(Catalog.new(), SEEK_ID).get()?
+    assert seek.mandatory
+    assert seek.unique == false
+    let attachments = Catalog.find(Catalog.new(), ATTACHMENTS_ID).get()?
+    assert attachments.disabled_profile == PROFILE_WEBM
+    let position = Catalog.find(Catalog.new(), POSITION_ID).get()?
+    assert position.disabled_profile == (PROFILE_MATROSKA_V5 + PROFILE_WEBM)
+    let info_kids = Catalog.children(Catalog.new(), INFO_ID)
+    assert has_id(info_kids, TIMESTAMP_SCALE_ID)
+    assert has_id(info_kids, MUXING_APP_ID)
+    assert has_id(info_kids, WRITING_APP_ID)
+    let block_kids = Catalog.children(Catalog.new(), BLOCK_GROUP_ID)
+    assert has_id(block_kids, BLOCK_ID)
+    assert has_id(block_kids, BLOCK_DURATION_ID)
+    assert has_id(block_kids, REFERENCE_BLOCK_ID)
+    let cue_kids = Catalog.children(Catalog.new(), CUE_TRACK_POSITIONS_ID)
+    assert has_id(cue_kids, CUE_TRACK_ID)
+    assert has_id(cue_kids, CUE_CLUSTER_POSITION_ID)
+    assert has_id(cue_kids, CUE_RELATIVE_POSITION_ID)
+    assert has_id(cue_kids, CUE_BLOCK_NUMBER_ID)
+}
+
+test "defaults used by clean and optimize" {
+    assert default_uint(TIMESTAMP_SCALE_ID) == .Some(1000000)
+    assert default_uint(FLAG_LACING_ID) == .Some(1)
+    assert default_uint(FLAG_ENABLED_ID) == .Some(1)
+    assert default_uint(CONTENT_COMP_ALGO_ID) == .Some(0)
+    assert default_uint(CONTENT_ENCODING_SCOPE_ID) == .Some(1)
+    assert default_uint(CUE_BLOCK_NUMBER_ID) == .None
+    assert default_uint(TAG_DEFAULT_BOGUS_ID) == .Some(1)
+    assert default_uint(TARGET_TYPE_VALUE_ID) == .Some(50)
+    assert default_uint(FIELD_ORDER_ID) == .Some(2)
+    assert default_uint(CHANNELS_ID) == .Some(1)
+    assert default_string(LANGUAGE_ID) == .Some("eng")
+    assert default_string(CHAP_LANGUAGE_ID) == .Some("eng")
+    assert default_string(TAG_LANGUAGE_ID) == .Some("und")
+    assert default_float_whole(SAMPLING_FREQUENCY_ID) == .Some(8000)
+    assert default_float_whole(TRACK_TIMESTAMP_SCALE_ID) == .Some(1)
+}
+
+test "doctype plus version selects the source profile" {
+    assert profile_from_doctype("matroska", 1) == PROFILE_MATROSKA_V1
+    assert profile_from_doctype("matroska", 2) == PROFILE_MATROSKA_V2
+    assert profile_from_doctype("matroska", 3) == PROFILE_MATROSKA_V3
+    assert profile_from_doctype("matroska", 4) == PROFILE_MATROSKA_V4
+    assert profile_from_doctype("matroska", 5) == PROFILE_MATROSKA_V5
+    assert profile_from_doctype("webm", 4) == PROFILE_WEBM
+    assert profile_from_doctype("divx", 1) == PROFILE_DIVX
+    assert PROFILE_MATROSKA_V1 == 0x0001u32
+    assert PROFILE_MATROSKA_V2 == 0x0002u32
+    assert PROFILE_MATROSKA_V3 == 0x0004u32
+    assert PROFILE_WEBM == 0x0008u32
+    assert PROFILE_DIVX == 0x0010u32
+    assert PROFILE_MATROSKA_V4 == 0x0020u32
+    assert PROFILE_MATROSKA_V5 == 0x0040u32
+    assert profile_label(PROFILE_WEBM) == "WebM"
+    assert profile_label(PROFILE_MATROSKA_V4) == "MatroskaV4"
+}
+
+test "registry exposes matroska ids to ebml2" {
+    let reg = ebml2.context.Registry.new()
+    register_matroska(mut reg)
+    assert ebml2.context.Registry.kind_of(reg, SEGMENT_ID) == .Some(ebml2.context.KIND_MASTER)
+    assert ebml2.context.Registry.kind_of(reg, SIMPLE_BLOCK_ID) == .Some(ebml2.context.KIND_BINARY)
+    assert ebml2.context.Registry.kind_of(reg, CONTENT_ENCODING_ID) == .Some(ebml2.context.KIND_MASTER)
+    assert ebml2.context.Registry.kind_of(reg, CUE_TRACK_POSITIONS_ID) == .Some(ebml2.context.KIND_MASTER)
+    let kids = ebml2.context.Registry.children_of(reg, SEGMENT_ID)
+    assert kids.len() == 8
+    assert ebml2.context.Registry.kind_of(reg, ebml2.context.EBML_HEAD_ID) == .Some(ebml2.context.KIND_MASTER)
+    let simple = Catalog.find(Catalog.new(), SIMPLE_BLOCK_ID).get()?
+    assert ebml2.context.semantic_disabled(ebml2.context.Semantic {
+        id: simple.id,
+        kind: simple.kind,
+        mandatory: simple.mandatory,
+        unique: simple.unique,
+        disabled_profile: simple.disabled_profile,
+    }, PROFILE_MATROSKA_V1)
+}

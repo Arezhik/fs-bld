@@ -2,6 +2,7 @@ Workspace {
     members: [
         "blood-corec",
         "blood-ebml2",
+        "blood-matroska2",
         "blood-mkclean",
     ],
 }
