@@ -5,14 +5,16 @@ on:
     branches: [main]
     paths:
       - 'blood/**'
+      - 'blood-mkclean/**'
       - '.github/workflows/blood-test.yml'
   pull_request:
     paths:
       - 'blood/**'
+      - 'blood-mkclean/**'
       - '.github/workflows/blood-test.yml'
 
 jobs:
-  test:
+  test-mkparts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +27,23 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> $GITHUB_PATH
 
-      - name: Run Blood tests
+      - name: Run mkparts Blood tests
         working-directory: blood
+        run: blood test
+
+  test-mkclean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Run mkclean Blood tests
+        working-directory: blood-mkclean
         run: blood test
