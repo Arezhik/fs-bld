@@ -98,20 +98,19 @@ fn has_ebml_head(data: [u8]) -> bool {
 
 /// Derive output path per C (clean.<basename> if no dst). Cite ~1880+ in mkclean.c.
 fn default_dst(src: str) -> str {
-    // Simple: clean. + basename. Full path split deferred.
     "clean." + src
 }
 
 /// Phase 1 minimal remux: pass-through after head validation.
-/// Exit codes match C: -2 missing input, -4 no EBML head, 0 success.
+/// Exit codes match C: 254 for missing input (-2), 252 for no head (-4), 0 success.
 fn remux_pass_through(src_path: str, dst_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let data = std.sys.Fs.read(src_path) catch {
-        std.sys.Stdio.write_err_bytes("Could not open file \"$src_path\" for reading\r\n")?
-        return 254 // -2 as u8 wrap; C uses -2
+        std.sys.Stdio.write_err_bytes("Could not open file \"$src_path\" for reading\r\n")
+        return 254
     }
     if !has_ebml_head(data) {
-        std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
-        return 252 // -4
+        std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")
+        return 252
     }
     std.sys.Fs.write(dst_path, data)?
     0
@@ -120,7 +119,7 @@ fn remux_pass_through(src_path: str, dst_path: str) -> u8 needs { std.sys.Fs, st
 fn run(cmd: Mkclean) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if cmd.version || cmd.src is .None {
         print_usage()?
-        return 255 // -1
+        return 255
     }
     let src = cmd.src.unwrap()
     let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
