@@ -17,6 +17,7 @@ def main():
         or "blood-mkclean" in path
         or "blood-corec" in path
         or "blood-ebml2" in path
+        or "blood-matroska2" in path
     )
     if path.endswith(".blood") and watched:
         content = event.get("tool_input", {}).get("content", "") or event.get("tool_input", {}).get("new_string", "")
