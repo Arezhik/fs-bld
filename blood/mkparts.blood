@@ -333,3 +333,58 @@ test "output_path naming" {
     assert output_path("recording.mkv", 1) == "recording.1.mkv"
     assert output_path("file", 0) == "0.file"
 }
+
+// Phase 4 TDD tests (initially red for missing quiet suppression and full split verification)
+
+test "quiet suppresses progress on multi-segment" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(ebml_head_id())
+        data.push_byte(0x80) // size 0
+        data.push_bytes(segment_id())
+        data.push_byte(0x80)
+        data.push_bytes(ebml_head_id())
+        data.push_byte(0x80)
+        data.push_bytes(segment_id())
+        data.push_byte(0x80)
+        std.sys.Fs.write("multi.mkv", data.into_vec())?
+        let cmd = Mkparts { split: true, quiet: true, version: false, src: .Some("multi.mkv") }
+        run(cmd)?
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert !out.contains("write segment")
+        assert !out.contains("Found")
+    }
+}
+
+test "multi-segment produces named outputs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(ebml_head_id())
+        data.push_byte(0x80)
+        data.push_bytes(segment_id())
+        data.push_byte(0x80)
+        data.push_bytes(ebml_head_id())
+        data.push_byte(0x80)
+        data.push_bytes(segment_id())
+        data.push_byte(0x80)
+        std.sys.Fs.write("multi.mkv", data.into_vec())?
+        let cmd = Mkparts { split: true, quiet: true, version: false, src: .Some("multi.mkv") }
+        run(cmd)?
+        assert std.sys.Fs.exists("multi.0.mkv")?
+        assert std.sys.Fs.exists("multi.1.mkv")?
+    }
+}
+
+test "single segment does not split" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(ebml_head_id())
+        data.push_byte(0x80)
+        data.push_bytes(segment_id())
+        data.push_byte(0x80)
+        std.sys.Fs.write("single.mkv", data.into_vec())?
+        let cmd = Mkparts { split: true, quiet: true, version: false, src: .Some("single.mkv") }
+        run(cmd)?
+        assert !std.sys.Fs.exists("single.0.mkv")?
+    }
+}
