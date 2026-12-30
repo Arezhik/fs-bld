@@ -1,5 +1,6 @@
 /// Matroska subset used by mkclean. Schema and the level-1 reader live in
-/// `schema.blood` and `segment.blood`. Refs #46.
+/// `schema.blood` and `segment.blood`. Block lacing and clusters live in
+/// `block.blood` and `cluster.blood`. Refs #46.
 namespace matroska2
 
 pub fn package_name() -> str {

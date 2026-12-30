@@ -1,0 +1,1154 @@
+/// Cluster parsing, timestamp scaling, and block linking used by mkclean.
+/// Cite: MATROSKA_Cluster*, MATROSKA_LinkClusterBlocks, LinkClusters, WriteCluster.
+/// Refs #46.
+namespace matroska2.cluster
+
+pub const TRACK_TYPE_VIDEO: u64 = 1
+pub const TRACK_TYPE_AUDIO: u64 = 2
+pub const TRACK_TYPE_SUBTITLE: u64 = 0x11
+
+pub const COMP_ZLIB: i64 = 0
+pub const COMP_BZLIB: i64 = 1
+pub const COMP_LZO1X: i64 = 2
+pub const COMP_HEADERSTRIP: i64 = 3
+
+pub enum ClusterError {
+    Truncated,
+    Invalid,
+    BadFile,
+}
+
+pub struct TrackState {
+    number: u64,
+    track_type: u64,
+    timestamp_scale: i64,
+    is_laced: bool,
+    has_compression: bool,
+    comp_algo: i64,
+    header_strip: Vec<u8>,
+}
+
+pub struct ClusterEntry {
+    is_simple: bool,
+    block: matroska2.block.Block,
+    has_duration: bool,
+    block_duration: u64,
+    has_discard_padding: bool,
+    discard_padding: i64,
+    references: Vec<i64>,
+}
+
+pub struct Cluster {
+    data_offset: u64,
+    end_offset: u64,
+    has_timestamp: bool,
+    timestamp_raw: i64,
+    global_timestamp: i64,
+    read_scale: i64,
+    write_scale: i64,
+    has_position: bool,
+    position: u64,
+    has_prev_size: bool,
+    prev_size: u64,
+    entries: Vec<ClusterEntry>,
+}
+
+pub fn new_track(number: u64, track_type: u64) -> TrackState {
+    let strip: Vec<u8> = []
+    TrackState {
+        number: number,
+        track_type: track_type,
+        timestamp_scale: 1,
+        is_laced: false,
+        has_compression: false,
+        comp_algo: 0,
+        header_strip: strip,
+    }
+}
+
+pub fn new_cluster(data_offset: u64, end_offset: u64) -> Cluster {
+    let entries: Vec<ClusterEntry> = []
+    Cluster {
+        data_offset: data_offset,
+        end_offset: end_offset,
+        has_timestamp: false,
+        timestamp_raw: 0,
+        global_timestamp: matroska2.block.INVALID_TIMESTAMP,
+        read_scale: 1000000,
+        write_scale: 1000000,
+        has_position: false,
+        position: 0,
+        has_prev_size: false,
+        prev_size: 0,
+        entries: entries,
+    }
+}
+
+fn read_uint(data: [u8], start: u64, size: u64) -> u64 fails { ClusterError } {
+    if size > 8 {
+        fail ClusterError.Invalid
+    }
+    if start + size > data.len() {
+        fail ClusterError.Truncated
+    }
+    let v = 0u64
+    let i = 0u64
+    while i < size {
+        v = v * 256 + data[start + i].to_u64()
+        i = i + 1
+    }
+    v
+}
+
+fn read_sint(data: [u8], start: u64, size: u64) -> i64 fails { ClusterError } {
+    if size == 0 {
+        return 0
+    }
+    if size > 8 {
+        fail ClusterError.Invalid
+    }
+    let u = read_uint(data, start, size)?
+    if size == 8 {
+        if data[start] >= 0x80u8 {
+            fail ClusterError.Invalid
+        }
+        return u.to_i64()
+    }
+    let shift = size * 8 - 1
+    let sign = 1u64 << shift
+    if u >= sign {
+        let span = sign * 2
+        0 - (span - u).to_i64()
+    } else {
+        u.to_i64()
+    }
+}
+
+struct RawEl {
+    id: u32,
+    data_offset: u64,
+    end_offset: u64,
+    size: u64,
+    unknown: bool,
+}
+
+fn read_raw(data: [u8], pos: u64, limit: u64) -> RawEl fails { ClusterError } {
+    if pos >= limit || pos >= data.len() {
+        fail ClusterError.Truncated
+    }
+    if ebml2.vint.read_ebml_id_opt(data, pos) is .None {
+        fail ClusterError.Invalid
+    }
+    let (ebml_id, id_width) = match ebml2.vint.read_ebml_id_opt(data, pos) {
+        .Some(pair) => pair,
+        .None => fail ClusterError.Invalid,
+    }
+    let size_pos = pos + id_width.to_u64()
+    if size_pos >= limit || size_pos >= data.len() {
+        fail ClusterError.Truncated
+    }
+    if ebml2.vint.read_coded_size_opt(data, size_pos) is .None {
+        fail ClusterError.Invalid
+    }
+    let coded = match ebml2.vint.read_coded_size_opt(data, size_pos) {
+        .Some(c) => c,
+        .None => fail ClusterError.Invalid,
+    }
+    let data_offset = size_pos + coded.width.to_u64()
+    if data_offset > limit {
+        fail ClusterError.Truncated
+    }
+    let end_offset = data_offset
+    let known = coded.value
+    if coded.is_unknown {
+        end_offset = limit
+    } else {
+        end_offset = data_offset + coded.value
+    }
+    if end_offset > limit || end_offset > data.len() {
+        fail ClusterError.Invalid
+    }
+    if end_offset < data_offset {
+        fail ClusterError.Invalid
+    }
+    RawEl {
+        id: ebml_id,
+        data_offset: data_offset,
+        end_offset: end_offset,
+        size: known,
+        unknown: coded.is_unknown,
+    }
+}
+
+fn empty_entry(move block: matroska2.block.Block, is_simple: bool) -> ClusterEntry {
+    let refs: Vec<i64> = []
+    ClusterEntry {
+        is_simple: is_simple,
+        block: move block,
+        has_duration: false,
+        block_duration: 0,
+        has_discard_padding: false,
+        discard_padding: 0,
+        references: refs,
+    }
+}
+
+fn parse_block_group(data: [u8], start: u64, end: u64) -> ClusterEntry fails { ClusterError } {
+    let block = matroska2.block.new_block(false)
+    let saw = false
+    let entry = empty_entry(move block, false)
+    let pos = start
+    while pos < end {
+        let raw = read_raw(data, pos, end)?
+        if raw.id == matroska2.schema.BLOCK_ID && !saw {
+            let parsed = try {
+                matroska2.block.parse_block_at(data, raw.data_offset, raw.end_offset - raw.data_offset, false)?
+            } catch {
+                matroska2.block.BlockError.Truncated => fail ClusterError.Truncated,
+                matroska2.block.BlockError.Invalid => fail ClusterError.Invalid,
+                matroska2.block.BlockError.BadLace => fail ClusterError.Invalid,
+                matroska2.block.BlockError.NotLoaded => fail ClusterError.Invalid,
+                matroska2.block.BlockError.Deferred => fail ClusterError.Invalid,
+            }
+            entry.block = parsed
+            saw = true
+        } else if raw.id == matroska2.schema.BLOCK_DURATION_ID && !entry.has_duration {
+            entry.block_duration = read_uint(data, raw.data_offset, raw.end_offset - raw.data_offset)?
+            entry.has_duration = true
+        } else if raw.id == matroska2.schema.REFERENCE_BLOCK_ID {
+            let rel = read_sint(data, raw.data_offset, raw.end_offset - raw.data_offset)?
+            entry.references.push(rel)
+        } else if raw.id == matroska2.schema.DISCARD_PADDING_ID && !entry.has_discard_padding {
+            entry.discard_padding = read_sint(data, raw.data_offset, raw.end_offset - raw.data_offset)?
+            entry.has_discard_padding = true
+        }
+        if raw.end_offset <= pos {
+            fail ClusterError.Invalid
+        }
+        pos = raw.end_offset
+    }
+    if !saw {
+        fail ClusterError.Invalid
+    }
+    matroska2.block.block_set_group(mut entry.block, entry.references.len() > 0)
+    entry
+}
+
+/// Parse a cluster body. `data_offset` is the first child. `end_offset` is
+/// exclusive and already accounts for an unknown-size cluster.
+pub fn parse_cluster_range(data: [u8], data_offset: u64, end_offset: u64) -> Cluster fails { ClusterError } {
+    if end_offset > data.len() || data_offset > end_offset {
+        fail ClusterError.Truncated
+    }
+    let cluster = new_cluster(data_offset, end_offset)
+    let pos = data_offset
+    while pos < end_offset {
+        let raw = read_raw(data, pos, end_offset)?
+        if raw.id == matroska2.schema.TIMESTAMP_ID && !cluster.has_timestamp {
+            cluster.timestamp_raw = read_uint(data, raw.data_offset, raw.end_offset - raw.data_offset)?.to_i64()
+            cluster.has_timestamp = true
+        } else if raw.id == matroska2.schema.POSITION_ID && !cluster.has_position {
+            cluster.position = read_uint(data, raw.data_offset, raw.end_offset - raw.data_offset)?
+            cluster.has_position = true
+        } else if raw.id == matroska2.schema.PREV_SIZE_ID && !cluster.has_prev_size {
+            cluster.prev_size = read_uint(data, raw.data_offset, raw.end_offset - raw.data_offset)?
+            cluster.has_prev_size = true
+        } else if raw.id == matroska2.schema.SIMPLE_BLOCK_ID {
+            let parsed = try {
+                matroska2.block.parse_block_at(data, raw.data_offset, raw.end_offset - raw.data_offset, true)?
+            } catch {
+                matroska2.block.BlockError.Truncated => fail ClusterError.Truncated,
+                matroska2.block.BlockError.Invalid => fail ClusterError.Invalid,
+                matroska2.block.BlockError.BadLace => fail ClusterError.Invalid,
+                matroska2.block.BlockError.NotLoaded => fail ClusterError.Invalid,
+                matroska2.block.BlockError.Deferred => fail ClusterError.Invalid,
+            }
+            cluster.entries.push(empty_entry(move parsed, true))
+        } else if raw.id == matroska2.schema.BLOCK_GROUP_ID {
+            let entry = parse_block_group(data, raw.data_offset, raw.end_offset)?
+            cluster.entries.push(entry)
+        }
+        if raw.end_offset <= pos {
+            fail ClusterError.Invalid
+        }
+        pos = raw.end_offset
+    }
+    cluster
+}
+
+fn map_head(data: [u8]) -> matroska2.segment.SegmentLayout fails { ClusterError } {
+    try {
+        matroska2.segment.scan_level1(data)?
+    } catch {
+        matroska2.segment.HeadError.NotEbml => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.Truncated => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.Invalid => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.BadReadVersion => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.BadMaxIdLength => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.BadMaxSizeLength => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.BadDocType => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.BadDocTypeReadVersion => fail ClusterError.BadFile,
+        matroska2.segment.HeadError.NoSegment => fail ClusterError.BadFile,
+    }
+}
+
+pub fn parse_file_clusters(data: [u8]) -> Vec<Cluster> fails { ClusterError } {
+    let layout = map_head(data)?
+    let out: Vec<Cluster> = []
+    let i = 0
+    while i < layout.children.len() {
+        let child = layout.children[i].clone()
+        if child.ebml_id == matroska2.schema.CLUSTER_ID {
+            let cluster = parse_cluster_range(data, child.data_offset, child.end_offset)?
+            out.push(cluster)
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// TimestampScale from the first Info element, or 1000000 when it is absent.
+pub fn file_timestamp_scale(data: [u8]) -> i64 fails { ClusterError } {
+    let layout = map_head(data)?
+    let i = 0
+    while i < layout.children.len() {
+        let child = layout.children[i].clone()
+        if child.ebml_id == matroska2.schema.INFO_ID {
+            let pos = child.data_offset
+            let end = child.end_offset
+            while pos < end {
+                let raw = read_raw(data, pos, end)?
+                if raw.id == matroska2.schema.TIMESTAMP_SCALE_ID {
+                    return read_uint(data, raw.data_offset, raw.end_offset - raw.data_offset)?.to_i64()
+                }
+                if raw.end_offset <= pos {
+                    fail ClusterError.Invalid
+                }
+                pos = raw.end_offset
+            }
+        }
+        i = i + 1
+    }
+    1000000
+}
+
+/// Cite: MATROSKA_ClusterTimestamp. Uses the read TimestampScale once, then caches.
+pub fn cluster_timestamp(mut cluster: Cluster) -> i64 {
+    if cluster.global_timestamp == matroska2.block.INVALID_TIMESTAMP && cluster.has_timestamp {
+        cluster.global_timestamp = cluster.timestamp_raw * cluster.read_scale
+    }
+    cluster.global_timestamp
+}
+
+/// Cite: MATROSKA_ClusterTimestampScale. `read` selects the read or write Info scale.
+pub fn cluster_timestamp_scale(cluster: Cluster, read: bool) -> i64 {
+    if !read {
+        return cluster.write_scale
+    }
+    cluster.read_scale
+}
+
+pub fn link_cluster_read_segment_info(mut cluster: Cluster, seg_scale: i64, use_for_write: bool) {
+    cluster.read_scale = seg_scale
+    if use_for_write {
+        cluster.write_scale = seg_scale
+    }
+}
+
+pub fn link_cluster_write_segment_info(mut cluster: Cluster, seg_scale: i64) {
+    cluster.write_scale = seg_scale
+}
+
+fn find_track(tracks: Vec<TrackState>, number: u64) -> i64 {
+    let i = 0
+    let found: i64 = 0 - 1
+    while i < tracks.len() {
+        if tracks[i].number == number {
+            found = i.to_i64()
+        }
+        i = i + 1
+    }
+    found
+}
+
+fn apply_track_compression(mut block: matroska2.block.Block, track: TrackState) -> bool {
+    if !track.has_compression {
+        return true
+    }
+    if block.data_set {
+        return false
+    }
+    if track.comp_algo == COMP_HEADERSTRIP {
+        return matroska2.block.block_apply_header_strip(mut block, track.header_strip)
+    }
+    if track.comp_algo == COMP_ZLIB || track.comp_algo == COMP_BZLIB || track.comp_algo == COMP_LZO1X {
+        return true
+    }
+    false
+}
+
+fn link_entry(mut entry: ClusterEntry, tracks: Vec<TrackState>, seg_scale: i64, keep_unmatched: bool) -> bool {
+    let idx = find_track(tracks.clone(), entry.block.track_number)
+    let found = idx >= 0
+    let comp_ok = true
+    if found {
+        let track = tracks[idx.to_u64()].clone()
+        if entry.block.read_linked {
+            comp_ok = true
+        } else {
+            comp_ok = apply_track_compression(mut entry.block, track.clone())
+        }
+        if comp_ok || keep_unmatched {
+            matroska2.block.link_block_read_segment_info(mut entry.block, seg_scale, track.timestamp_scale, true)
+        }
+    }
+    if !found && !keep_unmatched {
+        return false
+    }
+    if found && !comp_ok && !keep_unmatched {
+        return false
+    }
+    true
+}
+
+/// Cite: MATROSKA_LinkClusterBlocks. Unmatched blocks are dropped unless
+/// `keep_unmatched` is set. The segment scale is stored for later timestamps.
+pub fn link_cluster_blocks(mut cluster: Cluster, tracks: Vec<TrackState>, seg_scale: i64, keep_unmatched: bool) {
+    link_cluster_read_segment_info(mut cluster, seg_scale, true)
+    let kept: Vec<ClusterEntry> = []
+    let i = 0
+    while i < cluster.entries.len() {
+        let entry = cluster.entries[i].clone()
+        if link_entry(mut entry, tracks.clone(), seg_scale, keep_unmatched) {
+            kept.push(entry)
+        }
+        i = i + 1
+    }
+    cluster.entries = kept
+}
+
+/// Cite: MATROSKA_LinkBlockWithWriteTracks. Sets the write time unit from the track.
+pub fn link_block_with_write_tracks(mut block: matroska2.block.Block, tracks: Vec<TrackState>, seg_scale: i64) -> bool {
+    let idx = find_track(tracks.clone(), block.track_number)
+    if idx < 0 {
+        return false
+    }
+    let track = tracks[idx.to_u64()].clone()
+    if !block.write_linked {
+        if !apply_track_compression(mut block, track.clone()) {
+            return false
+        }
+    }
+    matroska2.block.link_block_write_segment_info(mut block, seg_scale, track.timestamp_scale)
+    true
+}
+
+pub fn link_block_write_segment_info(mut block: matroska2.block.Block, seg_scale: i64, track_scale: i64) {
+    matroska2.block.link_block_write_segment_info(mut block, seg_scale, track_scale)
+}
+
+fn rebuild_with_block_times(mut cluster: Cluster, cluster_ts: i64) {
+    let next: Vec<ClusterEntry> = []
+    let i = 0
+    while i < cluster.entries.len() {
+        let entry = cluster.entries[i].clone()
+        let ts = matroska2.block.block_timestamp(mut entry.block, cluster_ts)
+        if ts != matroska2.block.INVALID_TIMESTAMP {
+            let unit = if entry.block.write_linked {
+                entry.block.write_time_unit
+            } else {
+                entry.block.time_unit
+            }
+            let _ok = matroska2.block.block_set_timestamp(mut entry.block, ts, cluster_ts, unit)
+        }
+        next.push(entry)
+        i = i + 1
+    }
+    cluster.entries = next
+}
+
+/// Cite: MATROSKA_ClusterSetTimestamp. The cluster clock moves first, then each
+/// block rewrites its relative timestamp from the cached absolute time.
+pub fn cluster_set_timestamp(mut cluster: Cluster, timestamp: i64) {
+    cluster.global_timestamp = timestamp
+    let raw = matroska2.block.scale64(timestamp, 1, cluster.write_scale)
+    cluster.timestamp_raw = raw
+    cluster.has_timestamp = true
+    rebuild_with_block_times(mut cluster, timestamp)
+}
+
+/// Cite: MATROSKA_GetBlockForTimestamp. Returns the entry index, or -1.
+pub fn get_block_for_timestamp(mut cluster: Cluster, timestamp: i64, track: i64) -> i64 {
+    let cts = cluster_timestamp(mut cluster)
+    let next: Vec<ClusterEntry> = []
+    let found: i64 = 0 - 1
+    let i = 0
+    while i < cluster.entries.len() {
+        let entry = cluster.entries[i].clone()
+        let ts = matroska2.block.block_timestamp(mut entry.block, cts)
+        if found < 0i64 && entry.block.track_number == track.to_u64() && ts == timestamp {
+            found = i.to_i64()
+        }
+        next.push(entry)
+        i = i + 1
+    }
+    cluster.entries = next
+    found
+}
+
+fn mark_track_laced(mut tracks: Vec<TrackState>, number: u64) {
+    let next: Vec<TrackState> = []
+    let i = 0
+    while i < tracks.len() {
+        let track = tracks[i].clone()
+        if track.number == number {
+            track.is_laced = true
+        }
+        next.push(track)
+        i = i + 1
+    }
+    tracks = next
+}
+
+fn profile_forbids_simple(profile: u32) -> bool {
+    profile == matroska2.schema.PROFILE_MATROSKA_V1 || profile == matroska2.schema.PROFILE_DIVX
+}
+
+/// Cite: LinkClusters in mkclean.c. Returns -32 when a SimpleBlock is used in
+/// a v1 or DivX profile. Audio and subtitle blocks are marked as keyframes.
+/// A block with more than one frame marks that track as laced.
+pub fn link_clusters(mut clusters: Vec<Cluster>, mut tracks: Vec<TrackState>, seg_scale: i64, dst_profile: u32, offset: i64) -> i32 {
+    if profile_forbids_simple(dst_profile) {
+        let c = 0
+        while c < clusters.len() {
+            let e = 0
+            while e < clusters[c].entries.len() {
+                if clusters[c].entries[e].is_simple {
+                    return 0 - 32
+                }
+                e = e + 1
+            }
+            c = c + 1
+        }
+    }
+    let next: Vec<Cluster> = []
+    let c = 0
+    while c < clusters.len() {
+        let cluster = clusters[c].clone()
+        if offset != matroska2.block.INVALID_TIMESTAMP {
+            if !cluster.has_timestamp {
+                cluster.has_timestamp = true
+                cluster.timestamp_raw = 0
+            }
+            cluster.timestamp_raw = cluster.timestamp_raw + offset
+        }
+        link_cluster_blocks(mut cluster, tracks.clone(), seg_scale, false)
+        let rebuilt: Vec<ClusterEntry> = []
+        let e = 0
+        while e < cluster.entries.len() {
+            let entry = cluster.entries[e].clone()
+            let idx = find_track(tracks.clone(), entry.block.track_number)
+            if idx >= 0 {
+                let kind = tracks[idx.to_u64()].track_type
+                if kind == TRACK_TYPE_AUDIO || kind == TRACK_TYPE_SUBTITLE {
+                    matroska2.block.block_set_keyframe(mut entry.block, true)
+                    matroska2.block.block_set_discardable(mut entry.block, false)
+                }
+                if matroska2.block.block_get_frame_count(entry.block.clone()) > 1 {
+                    mark_track_laced(mut tracks, entry.block.track_number)
+                }
+            }
+            rebuilt.push(entry)
+            e = e + 1
+        }
+        cluster.entries = rebuilt
+        next.push(cluster)
+        c = c + 1
+    }
+    clusters = next
+    0
+}
+
+/// Cite: WriteCluster's equal-timestamp bump. The returned timestamp is the
+/// value mkclean stores as the previous cluster time. The bool is CuesChanged.
+pub fn write_cluster_timestamp(mut cluster: Cluster, prev: i64) -> (i64, bool) {
+    let orig = cluster_timestamp(mut cluster)
+    let changed = false
+    if prev != matroska2.block.INVALID_TIMESTAMP && orig != matroska2.block.INVALID_TIMESTAMP && prev >= orig {
+        let step = cluster_timestamp_scale(cluster.clone(), false)
+        cluster_set_timestamp(mut cluster, prev + step)
+        changed = true
+    }
+    let now = cluster_timestamp(mut cluster)
+    (now, changed)
+}
+
+fn push_id_byte(mut b: Vec<u8>, id: u8) {
+    b.push(id)
+}
+
+fn push_size_small(mut b: Vec<u8>, size: u64) {
+    b.push(0x80u8 | size.to_u8())
+}
+
+fn push_body(mut b: Vec<u8>, id: u8, payload: Vec<u8>) {
+    push_id_byte(mut b, id)
+    push_size_small(mut b, payload.len())
+    let i = 0
+    while i < payload.len() {
+        b.push(payload[i])
+        i = i + 1
+    }
+}
+
+fn u64_dec(v: u64) -> str {
+    if v == 0 {
+        return "0"
+    }
+    let n = v
+    let digs: Vec<u8> = []
+    while n > 0 {
+        digs.push((n % 10).to_u8())
+        n = n / 10
+    }
+    let out = "".clone()
+    let i = digs.len()
+    while i > 0 {
+        i = i - 1
+        out.push(dec_digit(digs[i]))
+    }
+    out
+}
+
+fn dec_digit(d: u8) -> str {
+    if d == 0u8 { "0" }
+    else if d == 1u8 { "1" }
+    else if d == 2u8 { "2" }
+    else if d == 3u8 { "3" }
+    else if d == 4u8 { "4" }
+    else if d == 5u8 { "5" }
+    else if d == 6u8 { "6" }
+    else if d == 7u8 { "7" }
+    else if d == 8u8 { "8" }
+    else { "9" }
+}
+
+fn i64_dec(v: i64) -> str {
+    if v < 0 {
+        let s = "-".clone()
+        let pos = 0 - v
+        s.push(u64_dec(pos.to_u64()))
+        s
+    } else {
+        u64_dec(v.to_u64())
+    }
+}
+
+fn bit(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+pub fn dump_cluster(mut cluster: Cluster, index: u64) -> str {
+    let raw = i64_dec(cluster.timestamp_raw)
+    let nblocks = u64_dec(cluster.entries.len())
+    let idx = u64_dec(index)
+    let s = "C${idx} raw=${raw} blocks=${nblocks}\n".clone()
+    let i = 0
+    while i < cluster.entries.len() {
+        let entry = cluster.entries[i].clone()
+        let kind = if entry.is_simple { "S" } else { "B" }
+        let track = u64_dec(entry.block.track_number)
+        let rel = i64_dec(entry.block.local_timestamp)
+        let kf = bit(matroska2.block.block_is_keyframe(entry.block.clone()))
+        let key = bit(matroska2.block.block_keyframe(entry.block.clone()))
+        let disc = bit(matroska2.block.block_discardable(entry.block.clone()))
+        let inv = bit(entry.block.invisible)
+        let lace = u64_dec(entry.block.lacing.to_u64())
+        let n = u64_dec(matroska2.block.block_get_frame_count(entry.block.clone()))
+        let sizes = "".clone()
+        let f = 0u64
+        let count = entry.block.frame_sizes.len()
+        while f < count {
+            if f > 0 {
+                sizes.push(",")
+            }
+            let sz = entry.block.frame_sizes[f]
+            sizes.push(i64_dec(sz))
+            f = f + 1
+        }
+        let refs = u64_dec(entry.references.len())
+        s.push("${kind} t=${track} rel=${rel} kf=${kf} key=${key} disc=${disc} inv=${inv} lace=${lace} n=${n} sz=${sizes} refs=${refs}\n")
+        i = i + 1
+    }
+    s
+}
+
+pub fn dump_file_blocks(data: [u8]) -> str fails { ClusterError } {
+    let scale = file_timestamp_scale(data)?
+    let clusters = parse_file_clusters(data)?
+    let s = "scale=${u64_dec(scale.to_u64())} clusters=${u64_dec(clusters.len())}\n".clone()
+    let i = 0
+    while i < clusters.len() {
+        let cluster = clusters[i].clone()
+        s.push(dump_cluster(mut cluster, i))
+        i = i + 1
+    }
+    s
+}
+
+fn file_block_dump(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    try {
+        dump_file_blocks(data)?
+    } catch {
+        ClusterError.Truncated => "ERR-TRUNC",
+        ClusterError.Invalid => "ERR-INVALID",
+        ClusterError.BadFile => "ERR-FILE",
+    }
+}
+
+fn add_flag(sum: i64, on: bool) -> i64 {
+    if on { sum + 1 } else { sum }
+}
+
+/// Unlinked block totals. Same fields as the temporary C driver STRUCT line.
+fn struct_line_of(clusters: Vec<Cluster>) -> str {
+    let blocks = 0i64
+    let sum_raw = 0i64
+    let sum_rel = 0i64
+    let sum_track = 0i64
+    let sum_sz = 0i64
+    let sum_lace = 0i64
+    let sum_kf = 0i64
+    let sum_key = 0i64
+    let sum_disc = 0i64
+    let sum_inv = 0i64
+    let sum_refs = 0i64
+    let i = 0
+    while i < clusters.len() {
+        let cluster = clusters[i].clone()
+        sum_raw = sum_raw + cluster.timestamp_raw
+        let j = 0
+        while j < cluster.entries.len() {
+            let entry = cluster.entries[j].clone()
+            blocks = blocks + 1
+            sum_rel = sum_rel + entry.block.local_timestamp
+            sum_track = sum_track + entry.block.track_number.to_i64()
+            sum_lace = sum_lace + entry.block.lacing.to_u64().to_i64()
+            sum_kf = add_flag(sum_kf, matroska2.block.block_is_keyframe(entry.block.clone()))
+            sum_key = add_flag(sum_key, matroska2.block.block_keyframe(entry.block.clone()))
+            sum_disc = add_flag(sum_disc, matroska2.block.block_discardable(entry.block.clone()))
+            sum_inv = add_flag(sum_inv, entry.block.invisible)
+            sum_refs = sum_refs + entry.references.len().to_i64()
+            let f = 0
+            while f < entry.block.frame_sizes.len() {
+                sum_sz = sum_sz + entry.block.frame_sizes[f]
+                f = f + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let clusters_s = u64_dec(clusters.len())
+    let blocks_s = i64_dec(blocks)
+    let raw_s = i64_dec(sum_raw)
+    let rel_s = i64_dec(sum_rel)
+    let track_s = i64_dec(sum_track)
+    let sz_s = i64_dec(sum_sz)
+    let lace_s = i64_dec(sum_lace)
+    let kf_s = i64_dec(sum_kf)
+    let key_s = i64_dec(sum_key)
+    let disc_s = i64_dec(sum_disc)
+    let inv_s = i64_dec(sum_inv)
+    let refs_s = i64_dec(sum_refs)
+    "STRUCT clusters=${clusters_s} blocks=${blocks_s} sum_raw=${raw_s} sum_rel=${rel_s} sum_track=${track_s} sum_sz=${sz_s} sum_lace=${lace_s} sum_kf=${kf_s} sum_key=${key_s} sum_disc=${disc_s} sum_inv=${inv_s} sum_refs=${refs_s}".clone()
+}
+
+fn file_struct_line(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    try {
+        let clusters = parse_file_clusters(data)?
+        struct_line_of(clusters)
+    } catch {
+        ClusterError.Truncated => "ERR-TRUNC",
+        ClusterError.Invalid => "ERR-INVALID",
+        ClusterError.BadFile => "ERR-FILE",
+    }
+}
+
+/// Absolute timestamps after linking TimestampScale and a track scale of 1.
+/// Cite: MATROSKA_ClusterTimestamp + MATROSKA_BlockTimestamp.
+fn file_time_line(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    try {
+        let scale = file_timestamp_scale(data)?
+        let clusters = parse_file_clusters(data)?
+        let gsum = 0i64
+        let asum = 0i64
+        let nabs = 0i64
+        let i = 0
+        while i < clusters.len() {
+            link_cluster_read_segment_info(mut clusters[i], scale, true)
+            let cts = cluster_timestamp(mut clusters[i])
+            if cts != matroska2.block.INVALID_TIMESTAMP {
+                gsum = gsum + cts
+            }
+            let j = 0
+            while j < clusters[i].entries.len() {
+                let entry = clusters[i].entries[j].clone()
+                matroska2.block.link_block_read_segment_info(mut entry.block, scale, 1, true)
+                let ts = matroska2.block.block_timestamp(mut entry.block, cts)
+                if ts != matroska2.block.INVALID_TIMESTAMP {
+                    asum = asum + ts
+                    nabs = nabs + 1
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        let clusters_s = u64_dec(clusters.len())
+        let gsum_s = i64_dec(gsum)
+        let nabs_s = i64_dec(nabs)
+        let asum_s = i64_dec(asum)
+        "ABS clusters=${clusters_s} gsum=${gsum_s} nabs=${nabs_s} asum=${asum_s}".clone()
+    } catch {
+        ClusterError.Truncated => "ERR-TRUNC",
+        ClusterError.Invalid => "ERR-INVALID",
+        ClusterError.BadFile => "ERR-FILE",
+    }
+}
+
+fn file_cluster_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    try {
+        let clusters = parse_file_clusters(data)?
+        clusters.len()
+    } catch {
+        ClusterError.Truncated => 0,
+        ClusterError.Invalid => 0,
+        ClusterError.BadFile => 0,
+    }
+}
+
+test "cluster timestamp, prev size, simple block, and block group reference" {
+    let body: Vec<u8> = []
+    let ts: Vec<u8> = []
+    ts.push(5u8)
+    push_body(mut body, 0xE7u8, ts)
+    let prev: Vec<u8> = []
+    prev.push(4u8)
+    push_body(mut body, 0xABu8, prev)
+    let simple: Vec<u8> = []
+    simple.push(0x81u8)
+    simple.push(0x00u8)
+    simple.push(0x00u8)
+    simple.push(0x80u8)
+    simple.push(0x11u8)
+    push_body(mut body, 0xA3u8, simple)
+    let group: Vec<u8> = []
+    let block: Vec<u8> = []
+    block.push(0x82u8)
+    block.push(0xFFu8)
+    block.push(0xFEu8)
+    block.push(0x00u8)
+    block.push(0x22u8)
+    push_body(mut group, 0xA1u8, block)
+    let dur: Vec<u8> = []
+    dur.push(40u8)
+    push_body(mut group, 0x9Bu8, dur)
+    let reference: Vec<u8> = []
+    reference.push(0xFFu8)
+    push_body(mut group, 0xFBu8, reference)
+    let pad: Vec<u8> = []
+    pad.push(0xFEu8)
+    push_id_byte(mut group, 0x75u8)
+    group.push(0xA2u8)
+    push_size_small(mut group, pad.len())
+    let p = 0
+    while p < pad.len() {
+        group.push(pad[p])
+        p = p + 1
+    }
+    push_body(mut body, 0xA0u8, group)
+    let cluster = parse_cluster_range(body, 0, body.len())?
+    assert cluster.has_timestamp
+    assert cluster.timestamp_raw == 5
+    assert cluster.has_prev_size
+    assert cluster.prev_size == 4
+    assert cluster.entries.len() == 2
+    assert cluster.entries[0].is_simple
+    assert cluster.entries[0].block.track_number == 1
+    assert matroska2.block.block_keyframe(cluster.entries[0].block.clone())
+    assert matroska2.block.block_get_length(cluster.entries[0].block.clone(), 0) == 1
+    assert !cluster.entries[1].is_simple
+    assert cluster.entries[1].block.local_timestamp == (0 - 2)
+    assert cluster.entries[1].has_duration
+    assert cluster.entries[1].block_duration == 40
+    assert cluster.entries[1].references.len() == 1
+    assert cluster.entries[1].references[0] == (0 - 1)
+    assert cluster.entries[1].has_discard_padding
+    assert cluster.entries[1].discard_padding == (0 - 2)
+    assert !matroska2.block.block_is_keyframe(cluster.entries[1].block.clone())
+    assert !matroska2.block.block_keyframe(cluster.entries[1].block.clone())
+    assert cluster_timestamp(mut cluster) == 5 * 1000000
+}
+
+test "linking drops an unknown track, marks audio keyframes, and rejects simple blocks in v1" {
+    let body: Vec<u8> = []
+    let ts: Vec<u8> = []
+    ts.push(10u8)
+    push_body(mut body, 0xE7u8, ts)
+    let simple: Vec<u8> = []
+    simple.push(0x81u8)
+    simple.push(0x00u8)
+    simple.push(0x05u8)
+    simple.push(0x00u8)
+    simple.push(0x01u8)
+    simple.push(0x02u8)
+    push_body(mut body, 0xA3u8, simple)
+    let audio: Vec<u8> = []
+    audio.push(0x82u8)
+    audio.push(0x00u8)
+    audio.push(0x01u8)
+    audio.push(0x04u8)
+    audio.push(0x01u8)
+    audio.push(0x03u8)
+    audio.push(0x04u8)
+    push_body(mut body, 0xA3u8, audio)
+    let cluster = parse_cluster_range(body.clone(), 0, body.len())?
+    let tracks: Vec<TrackState> = []
+    let video = new_track(1, TRACK_TYPE_VIDEO)
+    let sound = new_track(2, TRACK_TYPE_AUDIO)
+    tracks.push(video)
+    tracks.push(sound)
+    let clusters: Vec<Cluster> = []
+    clusters.push(cluster)
+    let code = link_clusters(mut clusters, mut tracks, 1000, matroska2.schema.PROFILE_MATROSKA_V2, matroska2.block.INVALID_TIMESTAMP)
+    assert code == 0
+    assert clusters.len() == 1
+    assert clusters[0].entries.len() == 2
+    assert clusters[0].read_scale == 1000
+    assert clusters[0].entries[0].block.read_linked
+    assert !matroska2.block.block_is_keyframe(clusters[0].entries[0].block.clone())
+    assert matroska2.block.block_is_keyframe(clusters[0].entries[1].block.clone())
+    assert !matroska2.block.block_discardable(clusters[0].entries[1].block.clone())
+    assert tracks[1].is_laced
+    assert !tracks[0].is_laced
+    let abs = matroska2.block.block_timestamp(mut clusters[0].entries[1].block, cluster_timestamp(mut clusters[0]))
+    assert abs == (10 + 1) * 1000
+    let found = get_block_for_timestamp(mut clusters[0], abs, 2)
+    assert found == 1
+    let missing = get_block_for_timestamp(mut clusters[0], abs, 9)
+    assert missing == (0 - 1)
+
+    let again = parse_cluster_range(body, 0, body.len())?
+    let only_video: Vec<TrackState> = []
+    only_video.push(new_track(1, TRACK_TYPE_VIDEO))
+    link_cluster_blocks(mut again, only_video, 1000, false)
+    assert again.entries.len() == 1
+    assert again.entries[0].block.track_number == 1
+
+    let banned: Vec<Cluster> = []
+    banned.push(parse_cluster_range(body, 0, body.len())?)
+    let ban_tracks: Vec<TrackState> = []
+    ban_tracks.push(new_track(1, TRACK_TYPE_VIDEO))
+    let rejected = link_clusters(mut banned, mut ban_tracks, 1000, matroska2.schema.PROFILE_MATROSKA_V1, 5)
+    assert rejected == (0 - 32)
+    assert banned[0].timestamp_raw == 10
+}
+
+test "cluster set timestamp keeps a cached absolute time and write bumps a tie" {
+    let body: Vec<u8> = []
+    let ts: Vec<u8> = []
+    ts.push(10u8)
+    push_body(mut body, 0xE7u8, ts)
+    let simple: Vec<u8> = []
+    simple.push(0x81u8)
+    simple.push(0x00u8)
+    simple.push(0x05u8)
+    simple.push(0x80u8)
+    simple.push(0x11u8)
+    push_body(mut body, 0xA3u8, simple)
+    let cluster = parse_cluster_range(body, 0, body.len())?
+    link_cluster_read_segment_info(mut cluster, 1000, true)
+    matroska2.block.link_block_read_segment_info(mut cluster.entries[0].block, 1000, 1, true)
+    let abs = matroska2.block.block_timestamp(mut cluster.entries[0].block, cluster_timestamp(mut cluster))
+    assert abs == 15000
+    cluster_set_timestamp(mut cluster, 20000)
+    assert cluster.timestamp_raw == 20
+    assert cluster.entries[0].block.global_timestamp == 15000
+    assert cluster.entries[0].block.local_timestamp == (0 - 5)
+    let (now, changed) = write_cluster_timestamp(mut cluster, 20000)
+    assert changed
+    assert now == 21000
+    let (same, same_changed) = write_cluster_timestamp(mut cluster, 1000)
+    assert !same_changed
+    assert same == 21000
+}
+
+test "header strip on link grows frame size and an unknown-size range stops at end" {
+    let body: Vec<u8> = []
+    let simple: Vec<u8> = []
+    simple.push(0x81u8)
+    simple.push(0x00u8)
+    simple.push(0x00u8)
+    simple.push(0x80u8)
+    simple.push(0x0Au8)
+    push_body(mut body, 0xA3u8, simple)
+    body.push(0xE7u8)
+    let cluster = parse_cluster_range(body.clone(), 0, body.len() - 1)?
+    assert cluster.entries.len() == 1
+    assert !cluster.has_timestamp
+    let track = new_track(1, TRACK_TYPE_VIDEO)
+    track.has_compression = true
+    track.comp_algo = COMP_HEADERSTRIP
+    track.header_strip.push(0x00u8)
+    track.header_strip.push(0x00u8)
+    track.header_strip.push(0x01u8)
+    let tracks: Vec<TrackState> = []
+    tracks.push(track)
+    link_cluster_blocks(mut cluster, tracks, 1000000, false)
+    assert matroska2.block.block_get_length(cluster.entries[0].block.clone(), 0) == 4
+    assert cluster.entries[0].block.disk_sizes[0] == 1
+    let loaded = matroska2.block.block_read_data(mut cluster.entries[0].block, body)?
+    assert loaded
+    let frame = matroska2.block.block_get_frame(cluster.entries[0].block.clone(), 0, true)?
+    assert frame.data.len() == 4
+    assert frame.data[3] == 0x0Au8
+}
+
+test "corpus files expose ten clusters" provide { std.sys.Host } {
+    let ffmpeg = "../blood-mkclean/test-corpus/test-ffmpeg-default.mkv"
+    let cues = "../blood-mkclean/test-corpus/test-ffmpeg-cues-front.mkv"
+    let cleaned = "../blood-mkclean/test-corpus/test-mkclean-0.9-optimize.mkv"
+    let merged = "../blood-mkclean/test-corpus/test-mkvmerge-default.mkv"
+    let same = "STRUCT clusters=10 blocks=710 sum_raw=44328 sum_rel=362160 sum_track=1180 sum_sz=131858 sum_lace=0 sum_kf=480 sum_key=480 sum_disc=0 sum_inv=0 sum_refs=0"
+    let times = "ABS clusters=10 gsum=44328000000 nabs=710 asum=3546097000000"
+    assert file_struct_line(ffmpeg)? == same
+    assert file_struct_line(cues)? == same
+    assert file_time_line(ffmpeg)? == times
+    assert file_time_line(cues)? == times
+    assert file_time_line(cleaned)? == times
+    assert file_struct_line(cleaned)? == "STRUCT clusters=10 blocks=710 sum_raw=44328 sum_rel=362160 sum_track=1180 sum_sz=131378 sum_lace=0 sum_kf=480 sum_key=480 sum_disc=0 sum_inv=0 sum_refs=0"
+    assert file_struct_line(merged)? == "STRUCT clusters=10 blocks=300 sum_raw=45000 sum_rel=142324 sum_track=360 sum_sz=131858 sum_lace=60 sum_kf=70 sum_key=70 sum_disc=0 sum_inv=0 sum_refs=0"
+    assert file_time_line(merged)? == "ABS clusters=10 gsum=45000000000 nabs=300 asum=1492324000000"
+
+    let ffmpeg_data = std.sys.Fs.read(ffmpeg)?
+    let ffmpeg_clusters = parse_file_clusters(ffmpeg_data)?
+    assert ffmpeg_clusters[0].entries.len() == 67
+    assert ffmpeg_clusters[0].entries[0].block.track_number == 1
+    assert ffmpeg_clusters[0].entries[0].block.local_timestamp == 0
+    assert matroska2.block.block_is_keyframe(ffmpeg_clusters[0].entries[0].block.clone())
+    assert matroska2.block.block_get_length(ffmpeg_clusters[0].entries[0].block.clone(), 0) == 3112
+    assert ffmpeg_clusters[0].entries[1].block.local_timestamp == 167
+    assert matroska2.block.block_get_length(ffmpeg_clusters[0].entries[1].block.clone(), 0) == 300
+    assert ffmpeg_clusters[0].entries[2].block.track_number == 2
+    assert matroska2.block.block_get_length(ffmpeg_clusters[0].entries[2].block.clone(), 0) == 132
+
+    let merged_data = std.sys.Fs.read(merged)?
+    let merged_clusters = parse_file_clusters(merged_data)?
+    let laced = merged_clusters[0].entries[0].block.clone()
+    assert laced.lacing == matroska2.block.LACING_XIPH
+    assert laced.track_number == 2
+    assert matroska2.block.block_get_frame_count(laced.clone()) == 8
+    assert matroska2.block.block_get_length(laced.clone(), 0) == 132
+    assert matroska2.block.block_get_length(laced.clone(), 1) == 224
+    assert matroska2.block.block_get_length(laced.clone(), 2) == 118
+    assert matroska2.block.block_get_length(laced.clone(), 3) == 121
+    assert matroska2.block.block_get_length(laced.clone(), 4) == 122
+    assert matroska2.block.block_get_length(laced.clone(), 5) == 133
+    assert matroska2.block.block_get_length(laced.clone(), 6) == 135
+    assert matroska2.block.block_get_length(laced.clone(), 7) == 135
+}
+
+test "synthetic lace cluster matches the c reference dump" {
+    let body: Vec<u8> = []
+    let ts: Vec<u8> = []
+    ts.push(7u8)
+    push_body(mut body, 0xE7u8, ts)
+    let none: Vec<u8> = []
+    none.push(0x81u8)
+    none.push(0xFFu8)
+    none.push(0xFEu8)
+    none.push(0x80u8)
+    none.push(0x11u8)
+    push_body(mut body, 0xA3u8, none)
+    let xiph: Vec<u8> = []
+    xiph.push(0x81u8)
+    xiph.push(0x00u8)
+    xiph.push(0x00u8)
+    xiph.push(0x02u8)
+    xiph.push(0x02u8)
+    xiph.push(0xFFu8)
+    xiph.push(0x00u8)
+    xiph.push(0x00u8)
+    let fill = 0u64
+    while fill < 255u64 {
+        xiph.push(0xAAu8)
+        fill = fill + 1u64
+    }
+    xiph.push(0xBBu8)
+    body.push(0xA3u8)
+    body.push(0x41u8)
+    body.push(0x08u8)
+    let k = 0u64
+    while k < xiph.len() {
+        body.push(xiph[k])
+        k = k + 1u64
+    }
+    let fixed: Vec<u8> = []
+    fixed.push(0x81u8)
+    fixed.push(0x00u8)
+    fixed.push(0x01u8)
+    fixed.push(0x04u8)
+    fixed.push(0x01u8)
+    fixed.push(0x01u8)
+    fixed.push(0x02u8)
+    fixed.push(0x03u8)
+    fixed.push(0x04u8)
+    fixed.push(0x05u8)
+    fixed.push(0x06u8)
+    push_body(mut body, 0xA3u8, fixed)
+    let ebml: Vec<u8> = []
+    ebml.push(0x81u8)
+    ebml.push(0x00u8)
+    ebml.push(0x00u8)
+    ebml.push(0x06u8)
+    ebml.push(0x02u8)
+    ebml.push(0x94u8)
+    ebml.push(0xB0u8)
+    let a = 0u64
+    while a < 20u64 {
+        ebml.push(0x11u8)
+        a = a + 1u64
+    }
+    let b = 0u64
+    while b < 5u64 {
+        ebml.push(0x22u8)
+        b = b + 1u64
+    }
+    let c = 0u64
+    while c < 5u64 {
+        ebml.push(0x33u8)
+        c = c + 1u64
+    }
+    push_body(mut body, 0xA3u8, ebml)
+    let group: Vec<u8> = []
+    group.push(0xA1u8)
+    group.push(0x85u8)
+    group.push(0x81u8)
+    group.push(0xFFu8)
+    group.push(0xFEu8)
+    group.push(0x00u8)
+    group.push(0x22u8)
+    group.push(0xFBu8)
+    group.push(0x81u8)
+    group.push(0xFFu8)
+    push_body(mut body, 0xA0u8, group)
+    let cluster = parse_cluster_range(body, 0, body.len())?
+    let text = dump_cluster(mut cluster, 0)
+    assert text == "C0 raw=7 blocks=5\nS t=1 rel=-2 kf=1 key=1 disc=0 inv=0 lace=0 n=1 sz=1 refs=0\nS t=1 rel=0 kf=0 key=0 disc=0 inv=0 lace=1 n=3 sz=255,0,1 refs=0\nS t=1 rel=1 kf=0 key=0 disc=0 inv=0 lace=2 n=2 sz=3,3 refs=0\nS t=1 rel=0 kf=0 key=0 disc=0 inv=0 lace=3 n=3 sz=20,5,5 refs=0\nB t=1 rel=-2 kf=0 key=0 disc=0 inv=0 lace=0 n=1 sz=1 refs=1\n"
+    let listed: Vec<Cluster> = []
+    listed.push(cluster)
+    assert struct_line_of(listed) == "STRUCT clusters=1 blocks=5 sum_raw=7 sum_rel=-3 sum_track=5 sum_sz=294 sum_lace=6 sum_kf=1 sum_key=1 sum_disc=0 sum_inv=0 sum_refs=1"
+}
