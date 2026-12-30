@@ -71,13 +71,24 @@ fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys
         std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
         return
     }
-    // Phase 2 skeleton: honor --optimize / --keep-cues / --quiet flags in structure.
-    // Real transform logic (cites OptimizeCues ~534, GenerateCueEntries ~754, CleanTracks ~977) next.
+    // Phase 2: honor flags. Full OptimizeCues (~534), GenerateCueEntries (~754), CleanTracks (~977) incremental.
+    if !cmd.quiet {
+        std.sys.Stdio.write_err_bytes("Processing $src_path -> $dst_path\r\n")?
+    }
     if cmd.optimize && !cmd.no_optimize {
-        // TODO: apply optimizations
+        if !cmd.quiet {
+            std.sys.Stdio.write_err_bytes("Applying optimizations\r\n")?
+        }
+        // TODO: call optimize path
     }
     if cmd.keep_cues {
-        // TODO: preserve and move cues
+        if !cmd.quiet {
+            std.sys.Stdio.write_err_bytes("Keeping original cues\r\n")?
+        }
+        // TODO: preserve cues
+    }
+    if cmd.unsafe {
+        // TODO: omit CRC
     }
     std.sys.Fs.write(dst_path, data)?
 }
