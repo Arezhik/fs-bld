@@ -108,3 +108,9 @@ pub fn main() -> i32 {
     eprint(HELP_TEXT)
     -1
 }
+
+/// Derive output path per C (clean.<basename> if no dst). Cite output naming ~1880+ in mkclean.c.
+fn default_dst(src: str) -> str {
+    // TODO: proper path split (dir/base/ext). For now append .clean
+    src + ".clean"
+}
