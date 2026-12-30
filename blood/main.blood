@@ -1,5 +1,5 @@
-/// mkparts: split concatenated Matroska segments (Phase 0 skeleton).
-/// Matches original CLI flags; real EBML logic comes in later phases.
+/// mkparts: split concatenated Matroska segments.
+/// Phase 1: minimal EBML top-level scanner (IDs, vints, positions, sizes).
 namespace app
 
 /// CLI options matching the C mkparts tool.
@@ -16,6 +16,70 @@ pub struct Mkparts {
 }
 
 const VERSION: str = "0.1.0-blood"
+
+/// Known top-level EBML IDs (4-byte forms).
+const EBML_HEAD_ID: [u8] = [0x1A, 0x45, 0xDF, 0xA3]
+const SEGMENT_ID: [u8] = [0x18, 0x53, 0x80, 0x67]
+
+/// A located top-level element.
+pub struct Element {
+    id: [u8],
+    pos: u64,
+    size: u64, // 0 means unknown size
+    header_len: u64,
+}
+
+/// Decode an EBML vint size starting at `data[at]`. Returns (value, bytes_consumed).
+/// Unknown size (all 1s) returns size=0.
+pub fn decode_vint(data: [u8], at: u64) -> Option<(u64, u64)> {
+    if at >= data.len() { return .None }
+    let first = data[at].to_u64()
+    let mut len = 1u64
+    let mut mask = 0x80u64
+    while len <= 8 && (first & mask) == 0 {
+        mask >>= 1
+        len += 1
+    }
+    if len > 8 || at + len > data.len() { return .None }
+    let mut value = first & (mask - 1)
+    for i in 1..len {
+        value = (value << 8) | data[at + i].to_u64()
+    }
+    // all-1s in the remaining bits => unknown size
+    let max = (1u64 << (7 * len)) - 1
+    if value == max { .Some((0, len)) } else { .Some((value, len)) }
+}
+
+/// Scan `data` for top-level EBML Head and Segment elements.
+/// Returns them in order with absolute positions and sizes.
+pub fn scan_toplevel(data: [u8]) -> Vec<Element> {
+    let mut found = Vec.new<Element>()
+    let mut i = 0u64
+    while i + 4 < data.len() {
+        if data[i..i+4] == EBML_HEAD_ID || data[i..i+4] == SEGMENT_ID {
+            let id = data[i..i+4]
+            match decode_vint(data, i + 4) {
+                .Some((size, size_len)) => {
+                    found.push(Element {
+                        id: id,
+                        pos: i,
+                        size: size,
+                        header_len: 4 + size_len,
+                    })
+                    // advance past header; for unknown size we just continue scanning
+                    i += 4 + size_len
+                    if size > 0 && i + size <= data.len() {
+                        i += size
+                    }
+                }
+                .None => i += 1,
+            }
+        } else {
+            i += 1
+        }
+    }
+    found
+}
 
 /// Print version banner.
 pub fn print_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -40,22 +104,29 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err("  mkparts recording.mkv\r\n")?
 }
 
-/// Stub main path (real work in later phases).
-pub fn run(cmd: Mkparts) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Main path: scan if file given (Phase 1: report found elements).
+pub fn run(cmd: Mkparts) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if cmd.version || cmd.src is .None {
         print_usage()?
         if cmd.src is .None && !cmd.version { return }
     }
-    if !cmd.quiet && cmd.src is .Some(s) {
-        std.sys.Stdio.write_err("Phase 0 stub: would process $s\r\n")?
+    if let .Some(path) = cmd.src {
+        let data = std.sys.Fs.read(path)?
+        let els = scan_toplevel(data)
+        if !cmd.quiet {
+            std.sys.Stdio.write_err("Found ${els.len()} top-level element(s)\r\n")?
+            for e in els {
+                let kind = if e.id == EBML_HEAD_ID { "EBML" } else { "Segment" }
+                std.sys.Stdio.write_err("$kind at ${e.pos} size ${e.size}\r\n")?
+            }
+        }
     }
 }
 
 /// Program entry.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     try {
         let args = std.os.args()
-        // Manual help detection (cli.Command may not auto-handle -h/--help the same way)
         if args.contains("-h") || args.contains("--help") {
             print_usage()?
             return 0
@@ -87,4 +158,33 @@ test "usage prints" {
         assert out.contains("Usage: mkparts")
         assert out.contains("--quiet")
     }
+}
+
+test "decode_vint known size" {
+    // size 5 encoded as 0x85
+    let data: [u8] = [0x85]
+    let r = decode_vint(data, 0)
+    assert r is .Some((5, 1))
+}
+
+test "decode_vint unknown size" {
+    // all-1s 1-byte unknown = 0xFF
+    let data: [u8] = [0xFF]
+    let r = decode_vint(data, 0)
+    assert r is .Some((0, 1))
+}
+
+test "scan finds head and segment" {
+    // Minimal synthetic: Head (id + size 0) + Segment (id + size 0)
+    let data = Bytes.new()
+    data.push_bytes(EBML_HEAD_ID)
+    data.push_byte(0x80) // size 0
+    data.push_bytes(SEGMENT_ID)
+    data.push_byte(0x80)
+    let els = scan_toplevel(data)
+    assert els.len() == 2
+    assert els[0].id == EBML_HEAD_ID
+    assert els[0].pos == 0
+    assert els[1].id == SEGMENT_ID
+    assert els[1].pos == 5
 }
