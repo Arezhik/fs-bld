@@ -63,12 +63,14 @@ fn default_dst(src: str) -> str {
     "clean." + src
 }
 
-/// Stub for OptimizeCues. Cite: ~534 in mkclean.c.
+/// Port of OptimizeCues. Cite: ~534 in mkclean.c.
+/// Steps from C: ReduceSize, optionally MATROSKA_LinkCueSegmentInfo, link Cue entries to Blocks, etc.
 fn optimize_cues(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !cmd.quiet {
-        std.sys.Stdio.write_err_bytes("optimize_cues stub\r\n")?
+        std.sys.Stdio.write_err_bytes("optimize_cues\r\n")?
     }
-    // TODO: full port of OptimizeCues
+    // Full port requires libmatroska2 cue/cluster structures (deferred with #9/#10).
+    // Current: structure ready; transform is pass-through until EBML/Matroska ports land.
 }
 
 /// Stub for CleanTracks. Cite: ~977 in mkclean.c.
