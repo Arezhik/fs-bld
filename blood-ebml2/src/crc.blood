@@ -1,0 +1,63 @@
+/// IEEE CRC-32. Init and final XOR are 0xFFFFFFFF. Payload is 4 little-endian bytes.
+namespace ebml2.crc
+
+fn mix(crc: u32) -> u32 {
+    let c = crc
+    let k: u32 = 0
+    while k < 8u32 {
+        if (c & 1u32) != 0u32 {
+            c = (c >> 1) ^ 0xEDB88320u32
+        } else {
+            c = c >> 1
+        }
+        k = k + 1
+    }
+    c
+}
+
+pub fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for b in data {
+        crc = mix(crc ^ b.to_u32())
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// ID 0xBF, size byte 0x84, then 4 little-endian CRC bytes. Total 6.
+pub fn crc_element_bytes(crc: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0xBFu8)
+    out.push(0x84u8)
+    out.push((crc & 0xFFu32).to_u8())
+    out.push(((crc >> 8) & 0xFFu32).to_u8())
+    out.push(((crc >> 16) & 0xFFu32).to_u8())
+    out.push(((crc >> 24) & 0xFFu32).to_u8())
+    out
+}
+
+fn ascii_digits() -> Vec<u8> {
+    let v: Vec<u8> = []
+    let n: u64 = 0
+    while n < 9 {
+        v.push(0x31u8 + n.to_u8())
+        n = n + 1
+    }
+    v
+}
+
+test "crc32 of empty and 123456789" {
+    let empty: Vec<u8> = []
+    assert crc32(empty) == 0u32
+    assert crc32(ascii_digits()) == 0xCBF43926u32
+}
+
+test "crc element is 6 bytes little endian" {
+    let bytes = crc_element_bytes(0xCBF43926u32)
+    assert bytes.len() == 6
+    assert bytes[0] == 0xBFu8
+    assert bytes[1] == 0x84u8
+    assert bytes[2] == 0x26u8
+    assert bytes[3] == 0x39u8
+    assert bytes[4] == 0xF4u8
+    assert bytes[5] == 0xCBu8
+}

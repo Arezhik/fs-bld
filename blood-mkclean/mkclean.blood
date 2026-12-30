@@ -52,15 +52,14 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes(HELP_TEXT)?
 }
 
-/// Minimal EBML head ID check (0x1A45DFA3). Cite: CheckMatroskaHead ~560 in mkclean.c.
+/// EBML head check via the ebml2 parser. Cite: CheckMatroskaHead ~560 in mkclean.c.
 fn has_ebml_head(data: [u8]) -> bool {
-    if data.len() < 4 { return false }
-    data[0] == 0x1Au8 && data[1] == 0x45u8 && data[2] == 0xDFu8 && data[3] == 0xA3u8
+    ebml2.parse.buffer_starts_with_ebml_head(data)
 }
 
-/// Derive output path per C (clean.<basename> if no dst). Cite ~1880+ in mkclean.c.
+/// Output path beside the source: clean.<name>.<ext>. Cite ~1833 in mkclean.c.
 fn default_dst(src: str) -> str {
-    "clean." + src
+    corec.path.mkclean_default_output_path(src)
 }
 
 /// Port of OptimizeCues. Cite: ~534 in mkclean.c.
@@ -182,13 +181,16 @@ fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys
 }
 
 fn run(cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if cmd.version || cmd.src is .None {
+    if cmd.version {
         print_usage()?
         return
     }
-    let src = cmd.src.unwrap()
-    let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
-    remux(src, dst, cmd)?
+    if cmd.src is .Some(src) {
+        let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
+        remux(src, dst, cmd)?
+        return
+    }
+    print_usage()?
 }
 
 /// Program entry.
@@ -206,6 +208,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         std.sys.IoError { .. } => 254,
         u => cli.report(u),
     }
+}
+
+test "default dst keeps the source directory" {
+    assert default_dst("dir/file.mkv") == "dir/clean.file.mkv"
+    assert default_dst("file.mkv") == "clean.file.mkv"
 }
 
 test "help exits and prints version" {

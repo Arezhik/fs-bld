@@ -1,0 +1,221 @@
+/// Master children, mandatory elements, profile checks, and the checksum flag.
+namespace ebml2.master
+
+pub enum MasterError {
+    Invalid,
+}
+
+fn each_child(doc: ebml2.element.Document, parent: corec.node.NodeId) -> Vec<corec.node.NodeId> {
+    let out: Vec<corec.node.NodeId> = []
+    let cur = ebml2.element.first_child(doc, parent)
+    while cur is .Some(id) {
+        out.push(id)
+        cur = ebml2.element.next_sibling(doc, id)
+    }
+    out
+}
+
+pub fn has_checksum(doc: ebml2.element.Document, id: corec.node.NodeId) -> bool {
+    ebml2.element.Document.body(doc, id).has_checksum
+}
+
+pub fn use_checksum(mut doc: ebml2.element.Document, id: corec.node.NodeId, on: bool) -> bool {
+    let body = ebml2.element.Document.body(doc, id)
+    let changed = body.has_checksum != on
+    body.has_checksum = on
+    if changed {
+        body.need_size_update = true
+    }
+    ebml2.element.Document.set_body(mut doc, id, move body)
+    changed
+}
+
+pub fn find_child(doc: ebml2.element.Document, parent: corec.node.NodeId, ebml_id: u32) -> Option<corec.node.NodeId> {
+    for id in each_child(doc, parent) {
+        if ebml2.element.Document.body(doc, id).ebml_id == ebml_id {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+fn child_matches(body: ebml2.element.ElementBody, sem: ebml2.context.Semantic) -> bool {
+    body.ebml_id == sem.id
+}
+
+pub fn check_mandatory(doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, with_default: bool, profile: u32) -> u64 {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind != ebml2.context.KIND_MASTER {
+        return 0
+    }
+    let missing: u64 = 0
+    for sem in ebml2.context.Registry.children_of(reg, body.ebml_id) {
+        if !sem.mandatory {
+            continue
+        }
+        if ebml2.context.semantic_disabled(sem, profile) {
+            continue
+        }
+        let has_default = sem.kind == ebml2.context.KIND_UINT || sem.kind == ebml2.context.KIND_STRING
+        if !with_default && has_default {
+            continue
+        }
+        if find_child(doc, id, sem.id) is .None {
+            missing = missing + 1
+        }
+    }
+    for child in each_child(doc, id) {
+        missing = missing + check_mandatory(doc, child, reg, with_default, profile)
+    }
+    missing
+}
+
+pub fn add_mandatory(mut doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) {
+    let parent = ebml2.element.Document.body(doc, id)
+    if parent.kind != ebml2.context.KIND_MASTER {
+        return
+    }
+    for sem in ebml2.context.Registry.children_of(reg, parent.ebml_id) {
+        if !sem.mandatory || !sem.unique {
+            continue
+        }
+        if ebml2.context.semantic_disabled(sem, profile) {
+            continue
+        }
+        if find_child(doc, id, sem.id) is .Some(_) {
+            continue
+        }
+        let child = ebml2.element.Document.create(mut doc, sem.id, sem.kind)
+        let _ = ebml2.element.append_child(mut doc, id, child)
+        if sem.kind == ebml2.context.KIND_UINT {
+            ebml2.scalar.set_uint(mut doc, child, ebml2.context.default_uint(sem.id))
+            let body = ebml2.element.Document.body(doc, child)
+            body.is_default = true
+            body.value_is_set = false
+            ebml2.element.Document.set_body(mut doc, child, move body)
+        } else if sem.kind == ebml2.context.KIND_STRING {
+            ebml2.scalar.set_text(mut doc, child, ebml2.context.default_string(sem.id))
+            let body = ebml2.element.Document.body(doc, child)
+            body.is_default = true
+            body.value_is_set = false
+            ebml2.element.Document.set_body(mut doc, child, move body)
+        }
+    }
+}
+
+/// Drops profile-invalid children and extra copies of a unique id. Missing mandatory stays.
+pub fn check_context(mut doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) -> u64 {
+    let parent = ebml2.element.Document.body(doc, id)
+    if parent.kind != ebml2.context.KIND_MASTER {
+        return 0
+    }
+    let semantics = ebml2.context.Registry.children_of(reg, parent.ebml_id)
+    let globals = ebml2.context.global_semantics()
+    let seen: Vec<u32> = []
+    let kids = each_child(doc, id)
+    for child in kids {
+        let body = ebml2.element.Document.body(doc, child)
+        let sem_found: Option<ebml2.context.Semantic> = .None
+        for sem in semantics {
+            if child_matches(body, sem) {
+                sem_found = .Some(sem)
+            }
+        }
+        if sem_found is .None {
+            for sem in globals {
+                if child_matches(body, sem) {
+                    sem_found = .Some(sem)
+                }
+            }
+        }
+        let drop_child = false
+        if sem_found is .Some(sem) {
+            if ebml2.context.semantic_disabled(sem, profile) {
+                drop_child = true
+            }
+            if sem.unique {
+                let already = false
+                for prev in seen {
+                    if prev == sem.id {
+                        already = true
+                    }
+                }
+                if already {
+                    drop_child = true
+                } else {
+                    seen.push(sem.id)
+                }
+            }
+        }
+        if drop_child {
+            corec.node.NodeTree.delete(mut doc.tree, child)
+        } else if body.kind == ebml2.context.KIND_MASTER {
+            let _ = check_context(mut doc, child, reg, profile)
+        }
+    }
+    check_mandatory(doc, id, reg, true, profile)
+}
+
+pub fn update_size(mut doc: ebml2.element.Document, id: corec.node.NodeId, with_default: bool) -> i64 fails { MasterError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind == ebml2.context.KIND_MASTER {
+        let sum: i64 = if body.has_checksum { 6 } else { 0 }
+        for child in each_child(doc, id) {
+            let child_body = ebml2.element.Document.body(doc, child)
+            if child_body.is_default && !with_default {
+                continue
+            }
+            if child_body.kind == ebml2.context.KIND_MASTER || child_body.need_size_update {
+                let _ = update_size(mut doc, child, with_default)?
+            }
+            let full = ebml2.element.full_size(doc, child, with_default)
+            if full == corec.error.INVALID_FILEPOS {
+                continue
+            }
+            let sized = ebml2.element.Document.body(doc, child)
+            if sized.data_size == corec.error.INVALID_FILEPOS {
+                fail MasterError.Invalid
+            }
+            sum = sum + full
+        }
+        let updated = ebml2.element.Document.body(doc, id)
+        updated.data_size = sum
+        updated.need_size_update = false
+        updated.is_finite = true
+        ebml2.element.Document.set_body(mut doc, id, move updated)
+        return sum
+    }
+    if body.kind == ebml2.context.KIND_UINT {
+        ebml2.scalar.set_uint(mut doc, id, body.uint_value)
+    } else if body.kind == ebml2.context.KIND_STRING {
+        ebml2.scalar.set_text(mut doc, id, body.text)
+    }
+    ebml2.element.data_size(doc, id)
+}
+
+test "checksum reserves 6 bytes and mandatory head children appear" {
+    let doc = ebml2.element.Document.new()
+    let reg = ebml2.context.Registry.new()
+    let head = ebml2.element.Document.create(mut doc, ebml2.context.EBML_HEAD_ID, ebml2.context.KIND_MASTER)
+    assert check_mandatory(doc, head, reg, true, ebml2.context.EBML_ANY_PROFILE) == 7
+    add_mandatory(mut doc, head, reg, ebml2.context.EBML_ANY_PROFILE)
+    assert check_mandatory(doc, head, reg, true, ebml2.context.EBML_ANY_PROFILE) == 0
+    assert use_checksum(mut doc, head, true)
+    assert has_checksum(doc, head)
+    let size = update_size(mut doc, head, true)?
+    assert size == 6 + 24 + 11
+}
+
+test "duplicate unique child is removed and the missing one stays missing" {
+    let doc = ebml2.element.Document.new()
+    let reg = ebml2.context.Registry.new()
+    let head = ebml2.element.Document.create(mut doc, ebml2.context.EBML_HEAD_ID, ebml2.context.KIND_MASTER)
+    let a = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VERSION_ID, ebml2.context.KIND_UINT)
+    let b = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VERSION_ID, ebml2.context.KIND_UINT)
+    let _ = ebml2.element.append_child(mut doc, head, a)
+    let _ = ebml2.element.append_child(mut doc, head, b)
+    let missing = check_context(mut doc, head, reg, ebml2.context.EBML_ANY_PROFILE)
+    assert find_child(doc, head, ebml2.context.EBML_VERSION_ID) == .Some(a)
+    assert ebml2.element.next_sibling(doc, a) is .None
+    assert missing == 6
+}

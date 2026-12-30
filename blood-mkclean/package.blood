@@ -1,4 +1,8 @@
 Package {
     name: "mkclean",
     entry: "app.main",
+    deps: [
+        Dep { name: "corec", source: .Path { path: "../blood-corec" } },
+        Dep { name: "ebml2", source: .Path { path: "../blood-ebml2" } },
+    ],
 }

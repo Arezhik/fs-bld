@@ -1,0 +1,169 @@
+/// EBML head schema plus an extensible lookup for later Matroska contexts.
+namespace ebml2.context
+
+pub const EBML_HEAD_ID: u32 = 0x1A45DFA3u32
+pub const EBML_VERSION_ID: u32 = 0x4286u32
+pub const EBML_READ_VERSION_ID: u32 = 0x42F7u32
+pub const EBML_MAX_ID_LENGTH_ID: u32 = 0x42F2u32
+pub const EBML_MAX_SIZE_LENGTH_ID: u32 = 0x42F3u32
+pub const EBML_DOCTYPE_ID: u32 = 0x4282u32
+pub const EBML_DOCTYPE_VERSION_ID: u32 = 0x4287u32
+pub const EBML_DOCTYPE_READ_VERSION_ID: u32 = 0x4285u32
+pub const EBML_VOID_ID: u32 = 0xECu32
+pub const EBML_CRC_ID: u32 = 0xBFu32
+pub const EBML_DUMMY_ID: u32 = 0xFFu32
+pub const EBML_ANY_PROFILE: u32 = 0xFFFFFFFFu32
+
+pub const KIND_MASTER: u8 = 1
+pub const KIND_UINT: u8 = 2
+pub const KIND_SINT: u8 = 3
+pub const KIND_FLOAT: u8 = 4
+pub const KIND_DATE: u8 = 5
+pub const KIND_STRING: u8 = 6
+pub const KIND_BINARY: u8 = 8
+pub const KIND_VOID: u8 = 9
+pub const KIND_CRC: u8 = 10
+pub const KIND_DUMMY: u8 = 11
+
+pub const SCOPE_PARTIAL_DATA: u8 = 0
+pub const SCOPE_ALL_DATA: u8 = 1
+pub const SCOPE_NO_DATA: u8 = 2
+
+@derive(Copy)
+pub struct Semantic {
+    id: u32,
+    kind: u8,
+    mandatory: bool,
+    unique: bool,
+    disabled_profile: u32,
+}
+
+pub struct MasterSchema {
+    id: u32,
+    kind: u8,
+    children: Vec<Semantic>,
+}
+
+pub struct Registry {
+    extra: Vec<MasterSchema>,
+}
+
+pub fn Registry.new() -> Registry {
+    Registry { extra: [] }
+}
+
+fn sem(id: u32, kind: u8, mandatory: bool, unique: bool) -> Semantic {
+    Semantic {
+        id: id,
+        kind: kind,
+        mandatory: mandatory,
+        unique: unique,
+        disabled_profile: 0,
+    }
+}
+
+pub fn head_semantics() -> Vec<Semantic> {
+    let v: Vec<Semantic> = []
+    v.push(sem(EBML_VERSION_ID, KIND_UINT, true, true))
+    v.push(sem(EBML_READ_VERSION_ID, KIND_UINT, true, true))
+    v.push(sem(EBML_MAX_ID_LENGTH_ID, KIND_UINT, true, true))
+    v.push(sem(EBML_MAX_SIZE_LENGTH_ID, KIND_UINT, true, true))
+    v.push(sem(EBML_DOCTYPE_ID, KIND_STRING, true, true))
+    v.push(sem(EBML_DOCTYPE_VERSION_ID, KIND_UINT, true, true))
+    v.push(sem(EBML_DOCTYPE_READ_VERSION_ID, KIND_UINT, true, true))
+    v
+}
+
+pub fn global_semantics() -> Vec<Semantic> {
+    let v: Vec<Semantic> = []
+    v.push(sem(EBML_VOID_ID, KIND_VOID, false, false))
+    v.push(sem(EBML_CRC_ID, KIND_CRC, false, true))
+    v
+}
+
+pub fn builtin_kind(id: u32) -> Option<u8> {
+    if id == EBML_HEAD_ID { .Some(KIND_MASTER) }
+    else if id == EBML_VERSION_ID { .Some(KIND_UINT) }
+    else if id == EBML_READ_VERSION_ID { .Some(KIND_UINT) }
+    else if id == EBML_MAX_ID_LENGTH_ID { .Some(KIND_UINT) }
+    else if id == EBML_MAX_SIZE_LENGTH_ID { .Some(KIND_UINT) }
+    else if id == EBML_DOCTYPE_ID { .Some(KIND_STRING) }
+    else if id == EBML_DOCTYPE_VERSION_ID { .Some(KIND_UINT) }
+    else if id == EBML_DOCTYPE_READ_VERSION_ID { .Some(KIND_UINT) }
+    else if id == EBML_VOID_ID { .Some(KIND_VOID) }
+    else if id == EBML_CRC_ID { .Some(KIND_CRC) }
+    else if id == EBML_DUMMY_ID { .Some(KIND_DUMMY) }
+    else { .None }
+}
+
+pub fn default_uint(id: u32) -> u64 {
+    if id == EBML_VERSION_ID { 1 }
+    else if id == EBML_READ_VERSION_ID { 1 }
+    else if id == EBML_MAX_ID_LENGTH_ID { 4 }
+    else if id == EBML_MAX_SIZE_LENGTH_ID { 8 }
+    else if id == EBML_DOCTYPE_VERSION_ID { 1 }
+    else if id == EBML_DOCTYPE_READ_VERSION_ID { 1 }
+    else { 0 }
+}
+
+pub fn default_string(id: u32) -> str {
+    if id == EBML_DOCTYPE_ID { "matroska" } else { "" }
+}
+
+pub fn is_global(id: u32) -> bool {
+    id == EBML_VOID_ID || id == EBML_CRC_ID
+}
+
+pub fn Registry.register(mut reg: Registry, id: u32, kind: u8, move children: Vec<Semantic>) {
+    reg.extra.push(MasterSchema { id: id, kind: kind, children: children })
+}
+
+pub fn Registry.kind_of(reg: Registry, id: u32) -> Option<u8> {
+    if builtin_kind(id) is .Some(k) {
+        return .Some(k)
+    }
+    for item in reg.extra {
+        if item.id == id {
+            return .Some(item.kind)
+        }
+    }
+    .None
+}
+
+pub fn Registry.children_of(reg: Registry, id: u32) -> Vec<Semantic> {
+    if id == EBML_HEAD_ID {
+        return head_semantics()
+    }
+    for item in reg.extra {
+        if item.id == id {
+            return item.children.clone()
+        }
+    }
+    []
+}
+
+pub fn semantic_disabled(sem: Semantic, profile: u32) -> bool {
+    sem.disabled_profile != 0 && (sem.disabled_profile & profile) != 0
+}
+
+test "builtin head void crc and dummy ids" {
+    assert builtin_kind(EBML_HEAD_ID) == .Some(KIND_MASTER)
+    assert builtin_kind(EBML_VOID_ID) == .Some(KIND_VOID)
+    assert builtin_kind(EBML_CRC_ID) == .Some(KIND_CRC)
+    assert builtin_kind(EBML_DUMMY_ID) == .Some(KIND_DUMMY)
+    assert default_uint(EBML_MAX_ID_LENGTH_ID) == 4
+    assert default_uint(EBML_MAX_SIZE_LENGTH_ID) == 8
+    assert default_string(EBML_DOCTYPE_ID) == "matroska"
+    assert head_semantics().len() == 7
+    assert is_global(EBML_VOID_ID)
+}
+
+test "callers can register a matroska context" {
+    let reg = Registry.new()
+    let kids: Vec<Semantic> = []
+    kids.push(sem(0x1549A966u32, KIND_MASTER, true, true))
+    Registry.register(mut reg, 0x18538067u32, KIND_MASTER, move kids)
+    assert Registry.kind_of(reg, 0x18538067u32) == .Some(KIND_MASTER)
+    assert Registry.children_of(reg, 0x18538067u32).len() == 1
+    assert Registry.kind_of(reg, EBML_HEAD_ID) == .Some(KIND_MASTER)
+}
