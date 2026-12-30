@@ -8,6 +8,10 @@ on:
       - 'blood-mkclean/**'
       - 'blood-corec/**'
       - 'blood-ebml2/**'
+      - 'blood-matroska2/**'
+      - 'scripts/mkclean_side_by_side.py'
+      - 'scripts/tdd_guard.py'
+      - 'tests/unit/test_mkclean_harness.py'
       - '.github/workflows/blood-test.yml'
   pull_request:
     paths:
@@ -15,6 +19,10 @@ on:
       - 'blood-mkclean/**'
       - 'blood-corec/**'
       - 'blood-ebml2/**'
+      - 'blood-matroska2/**'
+      - 'scripts/mkclean_side_by_side.py'
+      - 'scripts/tdd_guard.py'
+      - 'tests/unit/test_mkclean_harness.py'
       - '.github/workflows/blood-test.yml'
 
 jobs:
@@ -85,3 +93,13 @@ jobs:
       - name: Run ebml2 Blood tests
         working-directory: blood-ebml2
         run: blood test
+
+  # Python-only. Remux byte parity is still a stub (Phase 1 remux lands in a later PR),
+  # so this job does not run the side-by-side corpus comparison.
+  test-harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unit test the mkclean harness and TDD guard
+        run: python3 -m unittest discover -s tests/unit -p 'test_mkclean_harness.py' -v

@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "reference": "mkclean v0.10.0",
+  "flags": [
+    "--regression"
+  ],
+  "cases": [
+    {
+      "input": "test-ffmpeg-cues-front.mkv",
+      "exit_code": 0,
+      "output_filename": "clean.test-ffmpeg-cues-front.mkv",
+      "size": 137743,
+      "sha256": "02a66d95e841123b77638dc49a70b7a6e61f7a646346abf776039b078d8f2c5a",
+      "mode": "0644",
+      "stderr": "Progress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:  11%\rProgress 1/3:  21%\rProgress 1/3:  31%\rProgress 1/3:  41%\rProgress 1/3:  50%\rProgress 1/3:  60%\rProgress 1/3:  70%\rProgress 1/3:  80%\rProgress 1/3:  90%\rProgress 1/3: 100%\r\nGenerating Cues from scratch\r\nProgress 2/3:   1%\rProgress 2/3:  11%\rProgress 2/3:  21%\rProgress 2/3:  31%\rProgress 2/3:  41%\rProgress 2/3:  50%\rProgress 2/3:  60%\rProgress 2/3:  70%\rProgress 2/3:  80%\rProgress 2/3:  90%\rProgress 2/3: 100%\r\nThe Range element at 382 is not part of profile 'matroska v2', skipping\r\nThe Colour element at 379 is not part of profile 'matroska v2', skipping\r\nThe CodecDelay element at 491 is not part of profile 'matroska v2', skipping\r\nProgress 3/3:   1%\rProgress 3/3:  11%\rProgress 3/3:  21%\rProgress 3/3:  31%\rProgress 3/3:  41%\rProgress 3/3:  50%\rProgress 3/3:  60%\rProgress 3/3:  70%\rProgress 3/3:  80%\rProgress 3/3:  90%\rProgress 3/3: 100%\r\nFinished cleaning & optimizing \"clean.test-ffmpeg-cues-front.mkv\"\r\n"
+    },
+    {
+      "input": "test-ffmpeg-default.mkv",
+      "exit_code": 0,
+      "output_filename": "clean.test-ffmpeg-default.mkv",
+      "size": 137743,
+      "sha256": "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3",
+      "mode": "0644",
+      "stderr": "Progress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:  11%\rProgress 1/3:  21%\rProgress 1/3:  31%\rProgress 1/3:  40%\rProgress 1/3:  50%\rProgress 1/3:  60%\rProgress 1/3:  70%\rProgress 1/3:  80%\rProgress 1/3:  90%\rProgress 1/3: 100%\rProgress 1/3: 100%\r\nGenerating Cues from scratch\r\nProgress 2/3:   1%\rProgress 2/3:  11%\rProgress 2/3:  21%\rProgress 2/3:  31%\rProgress 2/3:  40%\rProgress 2/3:  50%\rProgress 2/3:  60%\rProgress 2/3:  70%\rProgress 2/3:  80%\rProgress 2/3:  90%\rProgress 2/3: 100%\r\nThe Range element at 382 is not part of profile 'matroska v2', skipping\r\nThe Colour element at 379 is not part of profile 'matroska v2', skipping\r\nThe CodecDelay element at 491 is not part of profile 'matroska v2', skipping\r\nProgress 3/3:   1%\rProgress 3/3:  11%\rProgress 3/3:  21%\rProgress 3/3:  31%\rProgress 3/3:  41%\rProgress 3/3:  50%\rProgress 3/3:  60%\rProgress 3/3:  70%\rProgress 3/3:  80%\rProgress 3/3:  90%\rProgress 3/3: 100%\r\nFinished cleaning & optimizing \"clean.test-ffmpeg-default.mkv\"\r\n"
+    },
+    {
+      "input": "test-mkclean-0.9-optimize.mkv",
+      "exit_code": 0,
+      "output_filename": "clean.test-mkclean-0.9-optimize.mkv",
+      "size": 137346,
+      "sha256": "129ea91e6ff40776516c61abc2b1f5e289d99f83b4e36746c3c2c676456abc10",
+      "mode": "0644",
+      "stderr": "Progress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:  11%\rProgress 1/3:  21%\rProgress 1/3:  31%\rProgress 1/3:  41%\rProgress 1/3:  50%\rProgress 1/3:  60%\rProgress 1/3:  70%\rProgress 1/3:  80%\rProgress 1/3:  90%\rProgress 1/3: 100%\r\nGenerating Cues from scratch\r\nProgress 2/3:   1%\rProgress 2/3:  11%\rProgress 2/3:  21%\rProgress 2/3:  31%\rProgress 2/3:  41%\rProgress 2/3:  50%\rProgress 2/3:  60%\rProgress 2/3:  70%\rProgress 2/3:  80%\rProgress 2/3:  90%\rProgress 2/3: 100%\r\nProgress 3/3:   1%\rProgress 3/3:  11%\rProgress 3/3:  21%\rProgress 3/3:  31%\rProgress 3/3:  41%\rProgress 3/3:  50%\rProgress 3/3:  60%\rProgress 3/3:  70%\rProgress 3/3:  80%\rProgress 3/3:  90%\rProgress 3/3: 100%\r\nFinished cleaning & optimizing \"clean.test-mkclean-0.9-optimize.mkv\"\r\n"
+    },
+    {
+      "input": "test-mkvmerge-default.mkv",
+      "exit_code": 0,
+      "output_filename": "clean.test-mkvmerge-default.mkv",
+      "size": 135935,
+      "sha256": "715b3fa3db78536bac66520c87e86a19048cb323ca6e9b898eb969195a1515df",
+      "mode": "0644",
+      "stderr": "Progress 1/3:   1%\rProgress 1/3:   1%\rProgress 1/3:   3%\rProgress 1/3:   4%\rProgress 1/3:   4%\rProgress 1/3:   4%\rProgress 1/3:  14%\rProgress 1/3:  24%\rProgress 1/3:  33%\rProgress 1/3:  43%\rProgress 1/3:  52%\rProgress 1/3:  62%\rProgress 1/3:  72%\rProgress 1/3:  81%\rProgress 1/3:  90%\rProgress 1/3: 100%\rProgress 1/3: 100%\rProgress 1/3: 100%\r\nGenerating Cues from scratch\r\nProgress 2/3:   4%\rProgress 2/3:  14%\rProgress 2/3:  24%\rProgress 2/3:  33%\rProgress 2/3:  43%\rProgress 2/3:  52%\rProgress 2/3:  62%\rProgress 2/3:  72%\rProgress 2/3:  81%\rProgress 2/3:  90%\rProgress 2/3: 100%\r\nThe Range element at 4419 is not part of profile 'matroska v2', skipping\r\nThe Colour element at 4416 is not part of profile 'matroska v2', skipping\r\nThe LanguageBCP47 element at 4386 is not part of profile 'matroska v2', skipping\r\nThe CodecDelay element at 4459 is not part of profile 'matroska v2', skipping\r\nThe LanguageBCP47 element at 4482 is not part of profile 'matroska v2', skipping\r\nProgress 3/3:   2%\rProgress 3/3:  12%\rProgress 3/3:  21%\rProgress 3/3:  31%\rProgress 3/3:  40%\rProgress 3/3:  49%\rProgress 3/3:  59%\rProgress 3/3:  69%\rProgress 3/3:  78%\rProgress 3/3:  88%\rProgress 3/3: 100%\r\nFinished cleaning & optimizing \"clean.test-mkvmerge-default.mkv\"\r\n"
+    }
+  ]
+}
