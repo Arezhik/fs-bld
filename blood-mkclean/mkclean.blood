@@ -81,7 +81,9 @@ fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys
         if !cmd.quiet {
             std.sys.Stdio.write_err_bytes("Applying optimizations\r\n")?
         }
-        // TODO: OptimizeCues, CleanTracks, ShrinkCommonHeader, BlockIsCompressed
+        // TODO: OptimizeCues (~534), CleanTracks (~977), ShrinkCommonHeader, BlockIsCompressed
+        // optimize_cues(data, cmd)?
+        // clean_tracks(data, cmd)?
     }
     if cmd.keep_cues {
         if !cmd.quiet {
