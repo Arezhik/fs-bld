@@ -97,7 +97,13 @@ fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys
         // TODO: stable writing-app string and date
     }
     if cmd.doctype is .Some(_) {
-        // TODO: force doctype version
+        // TODO: force doctype version (1-7)
+    }
+    if cmd.compalgo is .Some(_) {
+        // TODO: force compression algo (only 0=zlib accepted)
+    }
+    if cmd.read_buffer is .Some(_) || cmd.write_buffer is .Some(_) {
+        // TODO: apply buffer sizes
     }
     std.sys.Fs.write(dst_path, data)?
 }
