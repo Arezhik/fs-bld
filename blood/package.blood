@@ -1,4 +1,4 @@
 Package {
     name: "mkparts",
-    entry: "mkparts.main",
+    entry: "app.main",
 }
