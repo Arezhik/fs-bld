@@ -79,6 +79,46 @@ fn clean_tracks(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sy
     // TODO: full port of CleanTracks
 }
 
+/// Stub for GenerateCueEntries. Cite: ~754 in mkclean.c.
+fn generate_cue_entries(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !cmd.quiet {
+        std.sys.Stdio.write_err_bytes("generate_cue_entries stub\r\n")?
+    }
+    // TODO: full port
+}
+
+/// Stub for LinkClusters. Cite from outline.
+fn link_clusters(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !cmd.quiet {
+        std.sys.Stdio.write_err_bytes("link_clusters stub\r\n")?
+    }
+    // TODO: full port
+}
+
+/// Stub for SettleClustersWithCues.
+fn settle_clusters_with_cues(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !cmd.quiet {
+        std.sys.Stdio.write_err_bytes("settle_clusters_with_cues stub\r\n")?
+    }
+    // TODO: full port
+}
+
+/// Stub for ShrinkCommonHeader.
+fn shrink_common_header(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !cmd.quiet {
+        std.sys.Stdio.write_err_bytes("shrink_common_header stub\r\n")?
+    }
+    // TODO: full port
+}
+
+/// Stub for BlockIsCompressed.
+fn block_is_compressed(data: [u8], cmd: Mkclean) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !cmd.quiet {
+        std.sys.Stdio.write_err_bytes("block_is_compressed stub\r\n")?
+    }
+    // TODO: full port
+}
+
 /// Phase 2 remux with full flag structure.
 /// Full OptimizeCues (~534), GenerateCueEntries (~754), CleanTracks (~977), LinkClusters etc. remain incremental.
 fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -98,8 +138,12 @@ fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys
             std.sys.Stdio.write_err_bytes("Applying optimizations\r\n")?
         }
         optimize_cues(data, cmd)?
+        generate_cue_entries(data, cmd)?
+        link_clusters(data, cmd)?
+        settle_clusters_with_cues(data, cmd)?
         clean_tracks(data, cmd)?
-        // TODO: ShrinkCommonHeader, BlockIsCompressed
+        shrink_common_header(data, cmd)?
+        block_is_compressed(data, cmd)?
     }
     if cmd.keep_cues {
         if !cmd.quiet {
