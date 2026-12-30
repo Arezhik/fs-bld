@@ -1,5 +1,5 @@
 /// mkclean: clean and optimize Matroska files.
-/// Phase 1: working end-to-end remux (pass-through after EBML head check).
+/// Phase 2: optimize, cues, compression, and advanced flags.
 namespace app
 
 /// CLI options matching the C mkclean tool.
@@ -63,12 +63,21 @@ fn default_dst(src: str) -> str {
     "clean." + src
 }
 
-/// Phase 1 minimal remux: pass-through after head validation.
-fn remux_pass_through(src_path: str, dst_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Phase 2: apply optimize / cues / flags on top of pass-through.
+/// Full OptimizeCues, GenerateCueEntries, CleanTracks etc. from mkclean.c deferred to incremental commits.
+fn remux(src_path: str, dst_path: str, cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let data = std.sys.Fs.read(src_path)?
     if !has_ebml_head(data) {
         std.sys.Stdio.write_err_bytes("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
         return
+    }
+    // Phase 2 skeleton: honor --optimize / --keep-cues / --quiet flags in structure.
+    // Real transform logic (cites OptimizeCues ~534, GenerateCueEntries ~754, CleanTracks ~977) next.
+    if cmd.optimize && !cmd.no_optimize {
+        // TODO: apply optimizations
+    }
+    if cmd.keep_cues {
+        // TODO: preserve and move cues
     }
     std.sys.Fs.write(dst_path, data)?
 }
@@ -80,7 +89,7 @@ fn run(cmd: Mkclean) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError
     }
     let src = cmd.src.unwrap()
     let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
-    remux_pass_through(src, dst)?
+    remux(src, dst, cmd)?
 }
 
 /// Program entry.
@@ -109,7 +118,7 @@ test "help exits and prints version" {
     }
 }
 
-test "remux pass-through on valid head" {
+test "remux with optimize flag structure" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let data = std.bytes.Bytes.new()
         data.push_byte(0x1Au8)
@@ -118,7 +127,14 @@ test "remux pass-through on valid head" {
         data.push_byte(0xA3u8)
         data.push_byte(0x80u8)
         std.sys.Fs.write("in.mkv", data.into_vec())?
-        remux_pass_through("in.mkv", "out.mkv")?
+        let cmd = Mkclean {
+            remux: false, keep_cues: false, live: false, alt_3d: .None,
+            doctype: .None, timecodescale: .None, optimize: true, optimize_nv: false,
+            no_optimize: false, compalgo: .None, unsafe: false, regression: false,
+            read_buffer: .None, write_buffer: .None, quiet: true, version: false,
+            src: .Some("in.mkv"), dst: .Some("out.mkv"),
+        }
+        remux("in.mkv", "out.mkv", cmd)?
         assert std.sys.Fs.exists("out.mkv")?
     }
 }
