@@ -125,3 +125,16 @@ The hidden `base` preset sets `CMAKE_EXPORT_COMPILE_COMMANDS` to `ON`, and every
 - Run `clang-format` and `clang-tidy` only on changed C/H files, never across the whole tree. On a modified upstream file, check or format only the changed lines. Do not reformat the rest of an upstream file.
 - Run `clang-tidy` on changed `.c` files with `build/dev/compile_commands.json` available.
 - Follow `docs/fork-conventions.md` for exact formatting and tidy commands.
+
+## Blood ports (blood-corec, blood-ebml2, blood-matroska2, blood-mkclean)
+
+- TDD: add or change the `test` first, run `blood test`, see it fail (red), then implement until green.
+- A Blood `test` takes no `needs` clause; supply layers with `provide { ... }`.
+- Build corpus and fixture paths with `matroska2.repo_path(...)` (or an equivalent that works from both directories). `blood test` must pass from the repo root and from the package directory.
+- Before finishing, run `scripts/blood-test-all.sh`.
+- Portable tests: build temp and corpus paths with the path helpers, do not assert the host delimiter (use the `_for_os` helpers), and skip symlink tests when symlink creation fails (#72).
+- Blood-only tasks: do not edit C sources, C headers, or CMake files, not even temporarily, to satisfy a stop check. A `.blood` edit is the source write.
+- Use `scripts/mkclean_side_by_side.py` for C-versus-Blood comparisons.
+- Do not configure the `windows-msvc` or `mingw` presets on Linux. On Blood-only pull requests, skip CMake presets unless C or CMake files changed.
+- Keep a session to one flag group or one module. If a session passes about 120 model calls, stop, update the progress file, and continue in a new session.
+- Read a large file once. Slice by named line range only when the task names that range.

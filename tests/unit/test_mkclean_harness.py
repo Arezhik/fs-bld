@@ -140,7 +140,7 @@ class GuardTests(unittest.TestCase):
             "blood-matroska2/src/cluster.blood",
             "fn read_cluster() -> int { return 1 }\n",
         )
-        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.returncode, 2)
         self.assertIn("TDD GUARD", proc.stderr)
 
     def test_guard_allows_blood_matroska2_when_a_test_is_present(self) -> None:
