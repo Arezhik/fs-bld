@@ -67,8 +67,10 @@ pub fn split_path(path: str) -> SplitPathResult {
     let body_start: u64 = if scheme_at is .Some(at) { at + 3 } else { 0 }
     let has_host = if scheme_at is .Some(_) { !is_local_scheme(path) } else { false }
     let sep = rfind_sep_from(path, body_start)
+    // A separator at index 0 is the POSIX root. Keep it so "/file.mkv" stays
+    // under "/" instead of dropping into the working directory.
     let dir = if sep is .Some(at) {
-        slice_at(path, 0, at)
+        if at == 0 { slice_at(path, 0, 1) } else { slice_at(path, 0, at) }
     } else if has_host {
         path.clone()
     } else {
@@ -91,18 +93,41 @@ pub fn split_path(path: str) -> SplitPathResult {
     SplitPathResult { dir: dir, name: rest, ext: "" }
 }
 
-pub fn add_path_delimiter(dir: str) -> str {
-    if dir.len() == 0 { return "" }
-    let last = dir.byte(dir.len() - 1)
-    if last == 47 || last == 92 { return dir.clone() }
+fn host_is_windows() -> bool {
+    std.os.windows()
+}
+
+fn push_delim(dir: str, delim: str) -> str {
     let out = dir.clone()
-    out.push("/")
+    out.push(delim)
     out
 }
 
-pub fn mkclean_default_output_path(src: str) -> str {
+/// Cite: corec AddPathDelimiter. POSIX appends '/'. Windows appends '\\' for a
+/// local path and '/' for a scheme:// URL. An empty dir stays empty.
+pub fn add_path_delimiter_for_os(dir: str, is_windows: bool) -> str {
+    if dir.len() == 0 { return "" }
+    let last = dir.byte(dir.len() - 1)
+    let url = find_scheme(dir) is .Some(_)
+    if is_windows {
+        if url {
+            if last == 47 { return dir.clone() }
+            return push_delim(dir, "/")
+        }
+        if last == 92 { return dir.clone() }
+        return push_delim(dir, "\\")
+    }
+    if last == 47 { return dir.clone() }
+    push_delim(dir, "/")
+}
+
+pub fn add_path_delimiter(dir: str) -> str {
+    add_path_delimiter_for_os(dir, host_is_windows())
+}
+
+pub fn mkclean_default_output_path_for_os(src: str, is_windows: bool) -> str {
     let parts = split_path(src)
-    let out = if parts.dir.len() == 0 { "" } else { add_path_delimiter(parts.dir) }
+    let out = if parts.dir.len() == 0 { "" } else { add_path_delimiter_for_os(parts.dir, is_windows) }
     let path = out.clone()
     path.push("clean.")
     path.push(parts.name)
@@ -111,6 +136,10 @@ pub fn mkclean_default_output_path(src: str) -> str {
         path.push(parts.ext)
     }
     path
+}
+
+pub fn mkclean_default_output_path(src: str) -> str {
+    mkclean_default_output_path_for_os(src, host_is_windows())
 }
 
 test "split_path matches SplitPath vectors" {
@@ -166,7 +195,8 @@ test "delimiter and mkclean default output path" {
     assert add_path_delimiter("") == ""
     assert add_path_delimiter("dir") == "dir/"
     assert add_path_delimiter("dir/") == "dir/"
-    assert add_path_delimiter("dir\\") == "dir\\"
+    // POSIX AddPathDelimiter only treats '/' as a delimiter. A trailing '\' gains '/'.
+    assert add_path_delimiter("dir\\") == "dir\\/"
     assert mkclean_default_output_path("dir/file.mkv") == "dir/clean.file.mkv"
     assert mkclean_default_output_path("file.mkv") == "clean.file.mkv"
     assert mkclean_default_output_path("dir/noext") == "dir/clean.noext"
@@ -174,4 +204,33 @@ test "delimiter and mkclean default output path" {
     assert mkclean_default_output_path("dir/sub/my.movie.mkv") == "dir/sub/clean.my.movie.mkv"
     assert mkclean_default_output_path("dir\\file.mkv") == "dir/clean.file.mkv"
     assert mkclean_default_output_path("./file.mkv") == "./clean.file.mkv"
+    assert mkclean_default_output_path("/file.mkv") == "/clean.file.mkv"
+}
+
+test "root preservation and platform path delimiters" {
+    let root = split_path("/file.mkv")
+    assert root.dir == "/"
+    assert root.name == "file"
+    assert root.ext == "mkv"
+    let drive = split_path("C:\\file.mkv")
+    assert drive.dir == "C:"
+    assert drive.name == "file"
+    assert drive.ext == "mkv"
+    assert add_path_delimiter_for_os("", false) == ""
+    assert add_path_delimiter_for_os("dir", false) == "dir/"
+    assert add_path_delimiter_for_os("dir/", false) == "dir/"
+    assert add_path_delimiter_for_os("dir\\", false) == "dir\\/"
+    assert add_path_delimiter_for_os("dir", true) == "dir\\"
+    assert add_path_delimiter_for_os("dir\\", true) == "dir\\"
+    assert add_path_delimiter_for_os("http://host/dir", true) == "http://host/dir/"
+    assert add_path_delimiter_for_os("http://host/dir/", true) == "http://host/dir/"
+    assert add_path_delimiter_for_os("http://host/dir\\", true) == "http://host/dir\\/"
+    assert mkclean_default_output_path_for_os("/file.mkv", false) == "/clean.file.mkv"
+    assert mkclean_default_output_path_for_os("C:\\file.mkv", true) == "C:\\clean.file.mkv"
+    assert mkclean_default_output_path_for_os("C:\\sub\\in.mkv", true) == "C:\\sub\\clean.in.mkv"
+    assert mkclean_default_output_path_for_os("\\\\server\\share\\file.mkv", true) == "\\\\server\\share\\clean.file.mkv"
+    assert mkclean_default_output_path_for_os("a\\b/c.mkv", true) == "a\\b\\clean.c.mkv"
+    assert mkclean_default_output_path_for_os("a\\b/c.mkv", false) == "a\\b/clean.c.mkv"
+    assert mkclean_default_output_path_for_os("dir.with.dot/noext", false) == "dir.with.dot/clean.noext"
+    assert mkclean_default_output_path_for_os("dir.with.dot\\noext", true) == "dir.with.dot\\clean.noext"
 }
