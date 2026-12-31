@@ -1789,10 +1789,18 @@ fn note_laced(mut laced: Vec<bool>, track: u64) {
     laced[track] = true
 }
 
+fn view_block(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool) -> matroska2.block.Block fails { matroska2.block.BlockError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.ext_on && body.data_size > body.bytes.len().to_i64() {
+        return matroska2.block.parse_block_sized(body.bytes, body.data_size.to_u64(), is_simple)?
+    }
+    matroska2.block.parse_block(body.bytes.clone(), is_simple)?
+}
+
 fn patch_block(mut doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool, force_key: bool, mut laced: Vec<bool>) {
     let body = ebml2.element.Document.body(doc, id)
     let parsed = try {
-        matroska2.block.parse_block(body.bytes.clone(), is_simple)?
+        view_block(doc, id, is_simple)?
     } catch {
         u => return,
     }
@@ -1835,7 +1843,7 @@ fn link_clusters(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
             let eid = ebml2.element.Document.body(doc, child).ebml_id
             if eid == matroska2.schema.SIMPLE_BLOCK_ID {
                 let number = try {
-                    matroska2.block.block_track_num(matroska2.block.parse_block(ebml2.element.Document.body(doc, child).bytes.clone(), true)?)
+                    matroska2.block.block_track_num(view_block(doc, child, true)?)
                 } catch {
                     u => 0,
                 }
@@ -1846,7 +1854,7 @@ fn link_clusters(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
                 for g in kids(doc, child) {
                     if ebml2.element.Document.body(doc, g).ebml_id == matroska2.schema.BLOCK_ID {
                         let number = try {
-                            matroska2.block.block_track_num(matroska2.block.parse_block(ebml2.element.Document.body(doc, g).bytes.clone(), false)?)
+                            matroska2.block.block_track_num(view_block(doc, g, false)?)
                         } catch {
                             u => 0,
                         }
@@ -2420,7 +2428,7 @@ fn block_is_key(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: b
         }
     }
     let parsed = try {
-        matroska2.block.parse_block(ebml2.element.Document.body(doc, id).bytes.clone(), is_simple)?
+        view_block(doc, id, is_simple)?
     } catch {
         u => return false,
     }
@@ -2432,7 +2440,7 @@ fn block_is_key(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: b
 
 fn block_local_ts(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool) -> i64 {
     let parsed = try {
-        matroska2.block.parse_block(ebml2.element.Document.body(doc, id).bytes.clone(), is_simple)?
+        view_block(doc, id, is_simple)?
     } catch {
         u => return 0,
     }
@@ -2441,7 +2449,7 @@ fn block_local_ts(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple:
 
 fn block_track(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool) -> u64 {
     let parsed = try {
-        matroska2.block.parse_block(ebml2.element.Document.body(doc, id).bytes.clone(), is_simple)?
+        view_block(doc, id, is_simple)?
     } catch {
         u => return 0,
     }
@@ -3089,13 +3097,28 @@ fn shift_block_timecode_bytes(move payload: Vec<u8>, delta: i64) -> Vec<u8> {
     out
 }
 
+fn set_binary_keep_tail(mut doc: ebml2.element.Document, id: corec.node.NodeId, bytes: [u8]) {
+    let before = ebml2.element.Document.body(doc, id)
+    let logical = before.data_size
+    let keep_ext = before.ext_on
+    let ext_at = before.ext_off
+    ebml2.scalar.set_binary(mut doc, id, bytes)
+    if keep_ext && logical > bytes.len().to_i64() {
+        ebml2.element.force_size(mut doc, id, logical)
+        let kept = ebml2.element.Document.body(doc, id)
+        kept.ext_on = true
+        kept.ext_off = ext_at
+        ebml2.element.Document.set_body(mut doc, id, move kept)
+    }
+}
+
 fn shift_nested_block_times(mut doc: ebml2.element.Document, parent: corec.node.NodeId, delta: i64) {
     let cur = ebml2.element.first_child(doc, parent)
     while cur is .Some(child) {
         let body = ebml2.element.Document.body(doc, child)
         if body.ebml_id == matroska2.schema.SIMPLE_BLOCK_ID || body.ebml_id == matroska2.schema.BLOCK_ID {
             let patched = shift_block_timecode_bytes(move body.bytes.clone(), delta)
-            ebml2.scalar.set_binary(mut doc, child, patched)
+            set_binary_keep_tail(mut doc, child, patched)
         } else if body.kind == ebml2.context.KIND_MASTER {
             shift_nested_block_times(mut doc, child, delta)
         }
@@ -3556,7 +3579,7 @@ fn patch_block_timestamp(mut doc: ebml2.element.Document, id: corec.node.NodeId,
     let bits = if local < 0 { local + 65536 } else { local }
     bytes[off] = (bits / 256).to_u8()
     bytes[off + 1] = (bits % 256).to_u8()
-    ebml2.scalar.set_binary(mut doc, id, bytes)
+    set_binary_keep_tail(mut doc, id, bytes)
     true
 }
 
@@ -4106,28 +4129,667 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
     RemuxResult { code: 0, clusters: made, stamps: stamps }
 }
 
-fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
-    if !ebml2.parse.buffer_starts_with_ebml_head(data) {
-        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
-        return RemuxOutput { code: -4, bytes: [] }
+struct HeadGate {
+    stop: bool,
+    code: i32,
+    flags: Phase1Flags,
+    profile: u32,
+    src_profile: u32,
+}
+
+struct ParseState {
+    stop: bool,
+    code: i32,
+    fallback_memory: bool,
+    doc: ebml2.element.Document,
+    reg: ebml2.context.Registry,
+    flags: Phase1Flags,
+    profile: u32,
+    src_profile: u32,
+    info: Option<corec.node.NodeId>,
+    tracks: Option<corec.node.NodeId>,
+    chapters: Option<corec.node.NodeId>,
+    tags: Option<corec.node.NodeId>,
+    attachments: Option<corec.node.NodeId>,
+    clusters: Vec<corec.node.NodeId>,
+    source_cues: Option<corec.node.NodeId>,
+    total_size: i64,
+    original_segment_data: i64,
+    phases: i32,
+}
+
+struct Prepared {
+    stop: bool,
+    code: i32,
+    doc: ebml2.element.Document,
+    flags: Phase1Flags,
+    info_id: corec.node.NodeId,
+    tracks: Option<corec.node.NodeId>,
+    chapters: Option<corec.node.NodeId>,
+    attachments: Option<corec.node.NodeId>,
+    tags: Option<corec.node.NodeId>,
+    cues_id: Option<corec.node.NodeId>,
+    cue_refs: Vec<CueRef>,
+    clusters: Vec<corec.node.NodeId>,
+    app_extra: i64,
+    total_size: i64,
+    original_segment_data: i64,
+    phases: i32,
+    out_head: corec.node.NodeId,
+    head_full: i64,
+}
+
+fn zero_node() -> corec.node.NodeId {
+    corec.node.NodeId { index: 0, generation: 0 }
+}
+
+fn stop_parse(code: i32) -> ParseState {
+    let clusters: Vec<corec.node.NodeId> = []
+    ParseState {
+        stop: true,
+        code: code,
+        fallback_memory: false,
+        doc: ebml2.element.Document.new(),
+        reg: ebml2.context.Registry.new(),
+        flags: quiet_regression_flags(),
+        profile: 0,
+        src_profile: 0,
+        info: .None,
+        tracks: .None,
+        chapters: .None,
+        tags: .None,
+        attachments: .None,
+        clusters: clusters,
+        source_cues: .None,
+        total_size: 0,
+        original_segment_data: 0,
+        phases: 0,
     }
-    let reg = ebml2.context.Registry.new()
-    matroska2.schema.register_matroska(mut reg)
-    let doc = ebml2.element.Document.new()
-    let found = ebml2.parse.find_next_element(mut doc, data, 0, corec.error.INVALID_FILEPOS, false, reg, false)?
-    if found.found is .None {
-        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
-        return RemuxOutput { code: -4, bytes: [] }
+}
+
+fn stop_parse_fallback() -> ParseState {
+    let state = stop_parse(0)
+    state.stop = false
+    state.fallback_memory = true
+    state
+}
+
+fn stop_prepared(code: i32) -> Prepared {
+    let refs: Vec<CueRef> = []
+    let clusters: Vec<corec.node.NodeId> = []
+    Prepared {
+        stop: true,
+        code: code,
+        doc: ebml2.element.Document.new(),
+        flags: quiet_regression_flags(),
+        info_id: zero_node(),
+        tracks: .None,
+        chapters: .None,
+        attachments: .None,
+        tags: .None,
+        cues_id: .None,
+        cue_refs: refs,
+        clusters: clusters,
+        app_extra: 0,
+        total_size: 0,
+        original_segment_data: 0,
+        phases: 0,
+        out_head: zero_node(),
+        head_full: 0,
     }
-    let head = match found.found {
-        .Some(id) => id,
-        .None => return RemuxOutput { code: -4, bytes: [] },
+}
+
+const STREAM_EXT_MIN: u64 = 4096
+
+struct ByteSink {
+    crc_on: bool,
+    crc: u32,
+    write_on: bool,
+    at: u64,
+}
+
+fn crc_mix(crc: u32) -> u32 {
+    let c = crc
+    let k = 0u32
+    while k < 8u32 {
+        if (c & 1u32) != 0u32 {
+            c = (c >> 1) ^ 0xEDB88320u32
+        } else {
+            c = c >> 1
+        }
+        k = k + 1
     }
-    if ebml2.element.Document.body(doc, head).ebml_id != ebml2.context.EBML_HEAD_ID {
-        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
-        return RemuxOutput { code: -4, bytes: [] }
+    c
+}
+
+fn crc_feed(crc: u32, data: [u8]) -> u32 {
+    let c = crc
+    let i = 0u64
+    while i < data.len() {
+        c = crc_mix(c ^ data[i].to_u32())
+        i = i + 1
     }
-    load_value(mut doc, head, data, reg)?
+    c
+}
+
+fn streaming_eligible(flags: Phase1Flags) -> bool {
+    if flags.optimize || flags.unoptimize || flags.remux_flag || flags.alt_3d {
+        return false
+    }
+    if flags.comp_algo >= 0 {
+        return false
+    }
+    if flags.doctype == 4 {
+        return false
+    }
+    true
+}
+
+fn stream_chunk(read_kib: i64, write_kib: i64) -> u64 {
+    let read_n = 64u64 * 1024
+    let write_n = 64u64 * 1024
+    if read_kib > 0 {
+        read_n = read_kib.to_u64() * 1024
+    }
+    if write_kib > 0 {
+        write_n = write_kib.to_u64() * 1024
+    }
+    if read_n < write_n { read_n } else { write_n }
+}
+
+fn read_within(fd: std.os.Fd, at: u64, n: u64, file_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if n == 0 {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    if at > file_len || n > file_len - at {
+        fail ebml2.parse.ParseError.PastEof
+    }
+    std.sys.Fs.read_exact_at(fd, at, n)?
+}
+
+fn kind_or_dummy(reg: ebml2.context.Registry, id: u32, allow_dummy: bool) -> Option<u8> {
+    if ebml2.context.Registry.kind_of(reg, id) is .Some(kind) {
+        return .Some(kind)
+    }
+    if allow_dummy {
+        return .Some(ebml2.context.KIND_DUMMY)
+    }
+    .None
+}
+
+fn scan_fd(mut doc: ebml2.element.Document, fd: std.os.Fd, file_len: u64, start: u64, parent_end: i64, allow_dummy: bool, reg: ebml2.context.Registry, clamp_eof: bool) -> ebml2.parse.FindResult needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if parent_end != corec.error.INVALID_FILEPOS && start.to_i64() >= parent_end {
+        return ebml2.parse.FindResult { found: .None, upper_levels: 1, next_pos: start }
+    }
+    let pos = start
+    while pos < file_len {
+        let remain = file_len - pos
+        let want = 16u64
+        if want > remain {
+            want = remain
+        }
+        let buf = read_within(fd, pos, want, file_len)?
+        if ebml2.vint.read_ebml_id_opt(buf, 0) is .None {
+            if buf.len() == 0 {
+                break
+            }
+            let b0 = buf[0]
+            if (b0 & 0xF0u8) != 0u8 {
+                break
+            }
+            pos = pos + 1
+            continue
+        }
+        let (ebml_id, id_width) = match ebml2.vint.read_ebml_id_opt(buf, 0) {
+            .Some(pair) => pair,
+            .None => (0u32, 0u8),
+        }
+        let size_index = id_width.to_u64()
+        let buf2 = buf
+        if ebml2.vint.read_coded_size_opt(buf2, size_index) is .None {
+            let need = size_index + 8
+            if need > want && need <= remain {
+                buf2 = read_within(fd, pos, need, file_len)?
+            }
+            if ebml2.vint.read_coded_size_opt(buf2, size_index) is .None {
+                if pos + size_index >= file_len {
+                    break
+                }
+                pos = pos + 1
+                continue
+            }
+        }
+        let coded = match ebml2.vint.read_coded_size_opt(buf2, size_index) {
+            .Some(c) => c,
+            .None => ebml2.vint.CodedSize { value: 0, width: 1, is_unknown: false },
+        }
+        let size_pos = pos + size_index
+        let data_pos = size_pos + coded.width.to_u64()
+        let kind_opt = kind_or_dummy(reg, ebml_id, allow_dummy)
+        if kind_opt is .None {
+            pos = pos + 1
+            continue
+        }
+        let kind = match kind_opt {
+            .Some(k) => k,
+            .None => ebml2.context.KIND_DUMMY,
+        }
+        if coded.is_unknown {
+            let end = if parent_end != corec.error.INVALID_FILEPOS { parent_end } else { file_len.to_i64() }
+            if end > file_len.to_i64() {
+                end = file_len.to_i64()
+            }
+            let id = ebml2.element.Document.create(mut doc, ebml_id, kind)
+            ebml2.element.force_position(mut doc, id, pos.to_i64(), size_pos.to_i64(), end)
+            ebml2.element.set_size_length(mut doc, id, coded.width)
+            ebml2.element.set_infinite(mut doc, id)
+            let levels: i32 = if ebml2.context.is_global(ebml_id) { -1 } else { 0 }
+            return ebml2.parse.FindResult { found: .Some(id), upper_levels: levels, next_pos: data_pos }
+        }
+        let end_off = data_pos.to_i64() + coded.value.to_i64()
+        if end_off > file_len.to_i64() && !(clamp_eof && data_pos <= file_len) {
+            fail ebml2.parse.ParseError.PastEof
+        }
+        if parent_end != corec.error.INVALID_FILEPOS && end_off > parent_end {
+            return ebml2.parse.FindResult { found: .None, upper_levels: 1, next_pos: pos }
+        }
+        let id = ebml2.element.Document.create(mut doc, ebml_id, kind)
+        ebml2.element.force_size(mut doc, id, coded.value.to_i64())
+        ebml2.element.set_size_length(mut doc, id, coded.width)
+        ebml2.element.force_position(mut doc, id, pos.to_i64(), size_pos.to_i64(), end_off)
+        let levels: i32 = if ebml2.context.is_global(ebml_id) { -1 } else { 0 }
+        return ebml2.parse.FindResult { found: .Some(id), upper_levels: levels, next_pos: data_pos }
+    }
+    ebml2.parse.FindResult { found: .None, upper_levels: 0, next_pos: pos }
+}
+
+fn block_prefix_len(fd: std.os.Fd, file_len: u64, off: u64, full: u64, is_simple: bool) -> u64 needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    let n = 16u64
+    if n > full {
+        n = full
+    }
+    let spins = 0u64
+    while spins < 24 {
+        let prefix = read_within(fd, off, n, file_len)?
+        let parsed_try: Option<matroska2.block.Block> = try {
+            Option<matroska2.block.Block>.Some(matroska2.block.parse_block_sized(prefix, full, is_simple)?)
+        } catch {
+            u => .None,
+        }
+        if parsed_try is .None {
+            if n >= full {
+                return full
+            }
+            let next = n * 2
+            if next > full {
+                next = full
+            }
+            if next > 1048576 && full > 1048576 {
+                next = 1048576
+            }
+            if next <= n {
+                return n
+            }
+            n = next
+            spins = spins + 1
+            continue
+        }
+        let parsed = match parsed_try {
+            .Some(block) => block,
+            .None => return n,
+        }
+        let need = parsed.first_frame_offset
+        if need == 0 {
+            return n
+        }
+        if need > n {
+            if need > full {
+                return full
+            }
+            n = need
+            spins = spins + 1
+            continue
+        }
+        return need
+    }
+    if n > full { full } else { n }
+}
+
+fn externalize_payload(mut doc: ebml2.element.Document, id: corec.node.NodeId, fd: std.os.Fd, file_len: u64, start: u64, n: u64) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, ebml2.scalar.ScalarError, std.sys.IoError } {
+    let body = ebml2.element.Document.body(doc, id)
+    let is_block = body.ebml_id == matroska2.schema.SIMPLE_BLOCK_ID || body.ebml_id == matroska2.schema.BLOCK_ID
+    let is_bin = body.kind == ebml2.context.KIND_BINARY || body.kind == ebml2.context.KIND_CRC
+    if (!is_bin && !is_block) || n <= STREAM_EXT_MIN {
+        let raw = read_within(fd, start, n, file_len)?
+        store_scalar(mut doc, id, raw)?
+        return
+    }
+    if is_block {
+        let is_simple = body.ebml_id == matroska2.schema.SIMPLE_BLOCK_ID
+        let prefix_n = block_prefix_len(fd, file_len, start, n, is_simple)?
+        if prefix_n >= n {
+            let raw = read_within(fd, start, n, file_len)?
+            store_scalar(mut doc, id, raw)?
+            return
+        }
+        let prefix = read_within(fd, start, prefix_n, file_len)?
+        ebml2.scalar.set_binary(mut doc, id, prefix)
+        ebml2.element.force_size(mut doc, id, n.to_i64())
+        let kept = ebml2.element.Document.body(doc, id)
+        kept.ext_on = true
+        kept.ext_off = start
+        ebml2.element.Document.set_body(mut doc, id, move kept)
+        return
+    }
+    let was_crc = body.kind == ebml2.context.KIND_CRC
+    let empty: Vec<u8> = []
+    ebml2.scalar.set_binary(mut doc, id, empty)
+    ebml2.element.force_size(mut doc, id, n.to_i64())
+    let kept = ebml2.element.Document.body(doc, id)
+    kept.ext_on = true
+    kept.ext_off = start
+    if was_crc {
+        kept.kind = ebml2.context.KIND_CRC
+    }
+    ebml2.element.Document.set_body(mut doc, id, move kept)
+}
+
+fn load_master_children_fd(mut doc: ebml2.element.Document, id: corec.node.NodeId, fd: std.os.Fd, file_len: u64, start: u64, limit: i64, reg: ebml2.context.Registry) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, ebml2.scalar.ScalarError, std.sys.IoError } {
+    let pos = start
+    while pos < limit.to_u64() && pos < file_len {
+        let found_try: Option<ebml2.parse.FindResult> = try {
+            Option<ebml2.parse.FindResult>.Some(scan_fd(mut doc, fd, file_len, pos, limit, true, reg, false)?)
+        } catch {
+            ebml2.parse.ParseError.PastEof => .None,
+            ebml2.parse.ParseError.Invalid => .None,
+            _ => ?,
+        }
+        if found_try is .None {
+            break
+        }
+        let found = match found_try {
+            .Some(hit) => hit,
+            .None => break,
+        }
+        if found.upper_levels > 0 || found.found is .None {
+            break
+        }
+        let child = match found.found {
+            .Some(c) => c,
+            .None => break,
+        }
+        add_child(mut doc, id, child)
+        let loaded = try {
+            load_value_fd(mut doc, child, fd, file_len, reg)?
+            true
+        } catch {
+            ebml2.parse.ParseError.PastEof => false,
+            ebml2.parse.ParseError.Invalid => false,
+            ebml2.scalar.ScalarError.Invalid => false,
+            ebml2.scalar.ScalarError.PastEof => false,
+            _ => ?,
+        }
+        if !loaded {
+            delete_node(mut doc, child)
+            break
+        }
+        let end = ebml2.element.end_position(doc, child)
+        if end <= pos.to_i64() {
+            break
+        }
+        pos = end.to_u64()
+    }
+}
+
+fn load_value_fd(mut doc: ebml2.element.Document, id: corec.node.NodeId, fd: std.os.Fd, file_len: u64, reg: ebml2.context.Registry) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, ebml2.scalar.ScalarError, std.sys.IoError } {
+    let body = ebml2.element.Document.body(doc, id)
+    let data_at = ebml2.element.data_position(doc, id)
+    if body.kind == ebml2.context.KIND_MASTER {
+        if data_at < 0 {
+            return
+        }
+        let limit = if body.is_finite {
+            if body.data_size < 0 {
+                return
+            }
+            if data_at.to_u64() > file_len {
+                fail ebml2.parse.ParseError.PastEof
+            }
+            let end = data_at + body.data_size
+            if end > file_len.to_i64() { file_len.to_i64() } else { end }
+        } else {
+            let end = ebml2.element.end_position(doc, id)
+            if end < 0 || end > file_len.to_i64() { file_len.to_i64() } else { end }
+        }
+        load_master_children_fd(mut doc, id, fd, file_len, data_at.to_u64(), limit, reg)?
+        return
+    }
+    if !body.is_finite {
+        return
+    }
+    if data_at < 0 || body.data_size < 0 {
+        return
+    }
+    let start = data_at.to_u64()
+    let n = body.data_size.to_u64()
+    if start > file_len || n > file_len - start {
+        fail ebml2.parse.ParseError.PastEof
+    }
+    if body.kind == ebml2.context.KIND_VOID || body.kind == ebml2.context.KIND_DUMMY {
+        return
+    }
+    externalize_payload(mut doc, id, fd, file_len, start, n)?
+}
+
+fn bytes_have_webm(data: [u8], start: u64, end: u64) -> bool {
+    let stop = if end > data.len() { data.len() } else { end }
+    if stop < start + 4 {
+        return false
+    }
+    let i = start
+    while i + 4 <= stop {
+        if data[i] == 0x77u8 && data[i + 1] == 0x65u8 && data[i + 2] == 0x62u8 && data[i + 3] == 0x6Du8 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn peek_webm(fd: std.os.Fd, file_len: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_len < 5 {
+        return false
+    }
+    let n = 256u64
+    if n > file_len {
+        n = file_len
+    }
+    let buf = std.sys.Fs.read_exact_at(fd, 0, n)?
+    if ebml2.vint.read_ebml_id_opt(buf, 0) is .Some((id, width)) {
+        if id != ebml2.context.EBML_HEAD_ID {
+            return false
+        }
+        if ebml2.vint.read_coded_size_opt(buf, width.to_u64()) is .Some(coded) {
+            if coded.is_unknown {
+                return false
+            }
+            let data_at = width.to_u64() + coded.width.to_u64()
+            let end = data_at + coded.value
+            let head = buf
+            if end > head.len() {
+                if end > file_len || end > 65536 {
+                    return false
+                }
+                head = std.sys.Fs.read_exact_at(fd, 0, end)?
+            }
+            return bytes_have_webm(head, data_at, end)
+        }
+    }
+    false
+}
+
+fn write_full(fd: std.os.Fd, at: u64, data: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let off = 0u64
+    while off < data.len() {
+        let slice = copy_bytes(data, off, data.len() - off)
+        let n = std.sys.write_at_non_append_fd(fd, at + off, slice)?
+        if n == 0 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "write")
+        }
+        off = off + n
+    }
+}
+
+fn sink_push(mut sink: ByteSink, dst: std.os.Fd, data: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.len() == 0 {
+        return
+    }
+    if sink.crc_on {
+        sink.crc = crc_feed(sink.crc, data)
+    }
+    if sink.write_on {
+        write_full(dst, sink.at, data)?
+        sink.at = sink.at + data.len()
+    }
+}
+
+fn copy_into_sink(src: std.os.Fd, off: u64, n: u64, mut sink: ByteSink, dst: std.os.Fd, chunk: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = n
+    let at = off
+    while left > 0 {
+        let m = chunk
+        if m == 0 || m > left {
+            m = left
+        }
+        let got = std.sys.Fs.read_exact_at(src, at, m)?
+        if got.len() == 0 {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, "read")
+        }
+        sink_push(mut sink, dst, got)?
+        at = at + got.len()
+        left = left - got.len()
+    }
+}
+
+fn live_junk_bytes() -> Vec<u8> {
+    let junk: Vec<u8> = []
+    let n = 0u64
+    while n < LIVE_JUNK_BYTES {
+        junk.push(LIVE_JUNK_BYTE)
+        n = n + 1
+    }
+    junk
+}
+
+fn head_bytes(mut doc: ebml2.element.Document, id: corec.node.NodeId, keep: bool) -> Vec<u8> fails { ebml2.render.RenderError, ebml2.vint.VintError } {
+    let stream = corec.stream.MemStream.new()
+    let _ = ebml2.render.render_head(mut doc, id, mut stream, keep)?
+    corec.stream.MemStream.into_bytes(move stream)
+}
+
+fn render_exact(mut doc: ebml2.element.Document, id: corec.node.NodeId, with_default: bool) -> Vec<u8> fails { ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let stream = corec.stream.MemStream.new()
+    let _ = ebml2.render.render(mut doc, id, mut stream, with_default, false)?
+    corec.stream.MemStream.into_bytes(move stream)
+}
+
+fn node_has_external(doc: ebml2.element.Document, id: corec.node.NodeId) -> bool {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.ext_on && body.data_size > body.bytes.len().to_i64() {
+        return true
+    }
+    if body.kind == ebml2.context.KIND_MASTER {
+        for child in kids(doc, id) {
+            if node_has_external(doc, child) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn emit_children(mut doc: ebml2.element.Document, id: corec.node.NodeId, with_default: bool, src: std.os.Fd, dst: std.os.Fd, mut sink: ByteSink, chunk: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let cur = ebml2.element.first_child(doc, id)
+    while cur is .Some(child) {
+        let child_body = ebml2.element.Document.body(doc, child)
+        if !(child_body.is_default && !with_default) {
+            emit_node(mut doc, child, with_default, src, dst, mut sink, chunk)?
+        }
+        cur = ebml2.element.next_sibling(doc, child)
+    }
+}
+
+fn emit_node(mut doc: ebml2.element.Document, id: corec.node.NodeId, with_default: bool, src: std.os.Fd, dst: std.os.Fd, mut sink: ByteSink, chunk: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.is_default && !with_default {
+        return
+    }
+    if body.kind == ebml2.context.KIND_MASTER && node_has_external(doc, id) {
+        let _ = ebml2.master.update_size(mut doc, id, with_default)?
+        let head = head_bytes(mut doc, id, false)?
+        let fresh = ebml2.element.Document.body(doc, id)
+        if fresh.has_checksum {
+            let nested = ByteSink { crc_on: true, crc: 0xFFFFFFFFu32, write_on: false, at: 0 }
+            emit_children(mut doc, id, with_default, src, dst, mut nested, chunk)?
+            let sum = nested.crc ^ 0xFFFFFFFFu32
+            sink_push(mut sink, dst, head)?
+            sink_push(mut sink, dst, ebml2.crc.crc_element_bytes(sum))?
+            emit_children(mut doc, id, with_default, src, dst, mut sink, chunk)?
+        } else {
+            sink_push(mut sink, dst, head)?
+            emit_children(mut doc, id, with_default, src, dst, mut sink, chunk)?
+        }
+        return
+    }
+    if body.ext_on && body.data_size > body.bytes.len().to_i64() {
+        let head = head_bytes(mut doc, id, false)?
+        sink_push(mut sink, dst, head)?
+        if body.bytes.len() > 0 {
+            sink_push(mut sink, dst, body.bytes)?
+        }
+        let have = body.bytes.len()
+        if body.data_size > have.to_i64() {
+            let n = (body.data_size - have.to_i64()).to_u64()
+            let off = body.ext_off + have
+            copy_into_sink(src, off, n, mut sink, dst, chunk)?
+        }
+        return
+    }
+    let exact = render_exact(mut doc, id, with_default)?
+    sink_push(mut sink, dst, exact)?
+}
+
+fn could_not_open(path: str, action: str) -> str {
+    let msg = "Could not open file \"".clone()
+    msg.push(path)
+    msg.push("\" for ")
+    msg.push(action)
+    msg.push("\r\n")
+    msg
+}
+
+fn copy_flags(flags: Phase1Flags) -> Phase1Flags {
+    Phase1Flags {
+        regression: flags.regression,
+        quiet: flags.quiet,
+        live: flags.live,
+        unsafe: flags.unsafe,
+        keep_cues: flags.keep_cues,
+        remux_flag: flags.remux_flag,
+        optimize: flags.optimize,
+        optimize_video: flags.optimize_video,
+        unoptimize: flags.unoptimize,
+        comp_algo: flags.comp_algo,
+        doctype: flags.doctype,
+        timestamp_scale: flags.timestamp_scale,
+        alt_3d: flags.alt_3d,
+        alt_track: flags.alt_track,
+        date_seconds: flags.date_seconds,
+    }
+}
+
+fn classify_head(mut doc: ebml2.element.Document, head: corec.node.NodeId, flags: Phase1Flags) -> HeadGate needs { std.sys.Stdio } fails { std.sys.IoError } {
     let doc_type = "".clone()
     let doc_read = 1u64
     let saw_doc_read = false
@@ -4138,21 +4800,21 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
             msg.push(u64_dec(body.uint_value))
             msg.push(" not supported\r\n")
             write_err(msg)?
-            return RemuxOutput { code: -5, bytes: [] }
+            return HeadGate { stop: true, code: -5, flags: copy_flags(flags), profile: 0, src_profile: 0 }
         }
         if body.ebml_id == ebml2.context.EBML_MAX_ID_LENGTH_ID && body.uint_value > 4 {
             let msg = "EBML Max ID Length ".clone()
             msg.push(u64_dec(body.uint_value))
             msg.push(" not supported\r\n")
             write_err(msg)?
-            return RemuxOutput { code: -5, bytes: [] }
+            return HeadGate { stop: true, code: -5, flags: copy_flags(flags), profile: 0, src_profile: 0 }
         }
         if body.ebml_id == ebml2.context.EBML_MAX_SIZE_LENGTH_ID && body.uint_value > 8 {
             let msg = "EBML Max Coded Size ".clone()
             msg.push(u64_dec(body.uint_value))
             msg.push(" not supported\r\n")
             write_err(msg)?
-            return RemuxOutput { code: -5, bytes: [] }
+            return HeadGate { stop: true, code: -5, flags: copy_flags(flags), profile: 0, src_profile: 0 }
         }
         if body.ebml_id == ebml2.context.EBML_DOCTYPE_ID {
             doc_type = body.text.clone()
@@ -4165,7 +4827,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
                 msg.push(u64_dec(body.uint_value))
                 msg.push(" not supported\r\n")
                 write_err(msg)?
-                return RemuxOutput { code: -5, bytes: [] }
+                return HeadGate { stop: true, code: -5, flags: copy_flags(flags), profile: 0, src_profile: 0 }
             }
         }
     }
@@ -4179,7 +4841,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         msg.push(doc_type)
         msg.push("' not supported\r\n")
         write_err(msg)?
-        return RemuxOutput { code: -5, bytes: [] }
+        return HeadGate { stop: true, code: -5, flags: copy_flags(flags), profile: 0, src_profile: 0 }
     }
     let doc_version = if saw_doc_read { doc_read } else { 1 }
     if profile == matroska2.schema.PROFILE_MATROSKA_V1 && doc_version == 2 {
@@ -4196,11 +4858,44 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         profile = profile_from_doctype(flags.doctype)
     }
     // Cite: mkclean.c. WebM clears Optimize before clusters are read.
-    let flags = flags
+    let flags = copy_flags(flags)
     if profile == matroska2.schema.PROFILE_WEBM {
         flags.optimize = false
         flags.unoptimize = true
     }
+    HeadGate { stop: false, code: 0, flags: flags, profile: profile, src_profile: src_profile }
+}
+
+fn parse_bytes(data: [u8], flags: Phase1Flags) -> ParseState needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+
+    if !ebml2.parse.buffer_starts_with_ebml_head(data) {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return stop_parse(-4)
+    }
+    let reg = ebml2.context.Registry.new()
+    matroska2.schema.register_matroska(mut reg)
+    let doc = ebml2.element.Document.new()
+    let found = ebml2.parse.find_next_element(mut doc, data, 0, corec.error.INVALID_FILEPOS, false, reg, false)?
+    if found.found is .None {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return stop_parse(-4)
+    }
+    let head = match found.found {
+        .Some(id) => id,
+        .None => return stop_parse(-4),
+    }
+    if ebml2.element.Document.body(doc, head).ebml_id != ebml2.context.EBML_HEAD_ID {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return stop_parse(-4)
+    }
+    load_value(mut doc, head, data, reg)?
+    let gate = classify_head(mut doc, head, flags)?
+    if gate.stop {
+        return stop_parse(gate.code)
+    }
+    let flags = gate.flags
+    let profile = gate.profile
+    let src_profile = gate.src_profile
     let head_end = ebml2.element.end_position(doc, head)
     let scan = if head_end > 0 { head_end.to_u64() } else { 0 }
     let segment = corec.node.NodeId { index: 0, generation: 0 }
@@ -4232,7 +4927,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         break
     }
     if !have_segment {
-        return RemuxOutput { code: -5, bytes: [] }
+        return stop_parse(-5)
     }
     let seg_body = ebml2.element.Document.body(doc, segment)
     let total_size = if seg_body.is_finite { seg_body.end_position } else { data.len().to_i64() }
@@ -4317,18 +5012,59 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         }
         cursor = end.to_u64()
     }
+    ParseState {
+        stop: false,
+        code: 0,
+        fallback_memory: false,
+        doc: move doc,
+        reg: move reg,
+        flags: flags,
+        profile: profile,
+        src_profile: src_profile,
+        info: info,
+        tracks: tracks,
+        chapters: chapters,
+        tags: tags,
+        attachments: attachments,
+        clusters: move clusters,
+        source_cues: source_cues,
+        total_size: total_size,
+        original_segment_data: original_segment_data,
+        phases: phases,
+    }
+}
+
+fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+    if state.stop {
+        return stop_prepared(state.code)
+    }
+    let doc = state.doc
+    let reg = state.reg
+    let flags = state.flags
+    let profile = state.profile
+    let src_profile = state.src_profile
+    let info = state.info
+    let tracks = state.tracks
+    let chapters = state.chapters
+    let tags = state.tags
+    let attachments = state.attachments
+    let clusters = state.clusters
+    let source_cues = state.source_cues
+    let total_size = state.total_size
+    let original_segment_data = state.original_segment_data
+    let phases = state.phases
     end_progress(1, phases, flags.quiet)?
     if info is .None {
         write_err("The source Segment has no Segment Info section\r\n")?
-        return RemuxOutput { code: -6, bytes: [] }
+        return stop_prepared(-6)
     }
     let info_id = match info {
         .Some(id) => id,
-        .None => return RemuxOutput { code: -6, bytes: [] },
+        .None => return stop_prepared(-6),
     }
     if tracks is .None && clusters.len() > 0 {
         write_err("The source Segment has no Track Info section\r\n")?
-        return RemuxOutput { code: -7, bytes: [] }
+        return stop_prepared(-7)
     }
     if tracks is .None {
         write_err("Warning: the source Segment has no Track Info section (can be a chapter file)\r\n")?
@@ -4337,7 +5073,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         let cleaned = clean_tracks(mut doc, track_id, attachments, flags.quiet, profile, src_profile, flags.alt_3d, flags.alt_track, clusters.clone(), 0)?
         if cleaned.code != 0 {
             write_err("No Tracks left to use!\r\n")?
-            return RemuxOutput { code: cleaned.code, bytes: [] }
+            return stop_prepared(cleaned.code)
         }
         profile = cleaned.profile
         if !flags.unsafe {
@@ -4354,7 +5090,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         msg.push(profile_c_name(profile))
         msg.push("' try \"--doctype 3\"\r\n")
         write_err(msg)?
-        return RemuxOutput { code: 0, bytes: [] }
+        return stop_prepared(0)
     }
     if !flags.unsafe {
         let _ = ebml2.master.use_checksum(mut doc, info_id, true)
@@ -4415,7 +5151,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     if tracks is .Some(track_id) {
         let simple = reject_simple_blocks(doc, clusters.clone(), profile)?
         if simple != 0 {
-            return RemuxOutput { code: simple, bytes: [] }
+            return stop_prepared(simple)
         }
         laced = link_clusters(mut doc, clusters.clone(), track_id, reg, profile, flags.quiet, flags.unsafe)?
         apply_lacing_flags(mut doc, track_id, laced)
@@ -4426,10 +5162,10 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         if flags.remux_flag {
             let rebuilt = rebuild_remux(mut doc, clusters.clone(), track_id, old_scale.to_i64(), scale.to_i64(), flags.quiet, reg, profile, flags.unsafe)?
             if rebuilt.code == 1 {
-                return RemuxOutput { code: 0, bytes: [] }
+                return stop_prepared(0)
             }
             if rebuilt.code != 0 {
-                return RemuxOutput { code: rebuilt.code, bytes: [] }
+                return stop_prepared(rebuilt.code)
             }
             clusters = rebuilt.clusters
             cue_stamps = rebuilt.stamps.clone()
@@ -4523,6 +5259,48 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     }
     let out_head = build_head(mut doc, profile, flags.unsafe)
     let head_full = element_full(mut doc, out_head)?
+    Prepared {
+        stop: false,
+        code: 0,
+        doc: move doc,
+        flags: flags,
+        info_id: info_id,
+        tracks: tracks,
+        chapters: chapters,
+        attachments: attachments,
+        tags: tags,
+        cues_id: cues_id,
+        cue_refs: move cue_refs,
+        clusters: move clusters,
+        app_extra: app_extra,
+        total_size: total_size,
+        original_segment_data: original_segment_data,
+        phases: phases,
+        out_head: out_head,
+        head_full: head_full,
+    }
+}
+
+fn render_prepared(move prep: Prepared, dst_name: str) -> RemuxOutput needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+    if prep.stop {
+        return RemuxOutput { code: prep.code, bytes: [] }
+    }
+    let doc = prep.doc
+    let flags = prep.flags
+    let info_id = prep.info_id
+    let tracks = prep.tracks
+    let chapters = prep.chapters
+    let attachments = prep.attachments
+    let tags = prep.tags
+    let cues_id = prep.cues_id
+    let cue_refs = prep.cue_refs
+    let clusters = prep.clusters
+    let app_extra = prep.app_extra
+    let total_size = prep.total_size
+    let original_segment_data = prep.original_segment_data
+    let phases = prep.phases
+    let out_head = prep.out_head
+    let head_full = prep.head_full
     let stream = corec.stream.MemStream.new()
     render_to(mut doc, out_head, mut stream, true)?
     let segment_data_size = 0i64
@@ -4707,6 +5485,225 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     RemuxOutput { code: 0, bytes: corec.stream.MemStream.into_bytes(move stream) }
 }
 
+fn render_prepared_file(move prep: Prepared, dst_name: str, src_fd: std.os.Fd, dst_fd: std.os.Fd, chunk: u64) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    if prep.stop {
+        return
+    }
+    let doc = prep.doc
+    let flags = prep.flags
+    let info_id = prep.info_id
+    let tracks = prep.tracks
+    let chapters = prep.chapters
+    let attachments = prep.attachments
+    let tags = prep.tags
+    let cues_id = prep.cues_id
+    let cue_refs = prep.cue_refs
+    let clusters = prep.clusters
+    let app_extra = prep.app_extra
+    let total_size = prep.total_size
+    let original_segment_data = prep.original_segment_data
+    let phases = prep.phases
+    let out_head = prep.out_head
+    let head_full = prep.head_full
+    let sink = ByteSink { crc_on: false, crc: 0, write_on: true, at: 0 }
+    emit_node(mut doc, out_head, true, src_fd, dst_fd, mut sink, chunk)?
+    let segment_data_size = 0i64
+    let extra = 0i64
+    // Cite: WriteCluster bumps a duplicate timestamp before the cluster is rendered.
+    // Doing it here, before PrevSize / Cues / SegmentSize are finalized, keeps the
+    // layout valid when the timestamp's coded width grows (255 -> 256).
+    let ts_scale = cluster_timestamp_scale(doc, info_id)
+    let old_cluster_sizes: Vec<i64> = []
+    let pre_i = 0u64
+    while pre_i < clusters.len() {
+        old_cluster_sizes.push(ebml2.element.full_size(doc, clusters[pre_i], false))
+        pre_i = pre_i + 1
+    }
+    let ts_notes: Vec<ClusterTsNote> = []
+    let ts_prev = INVALID_TS
+    let ts_grew = false
+    let ts_i = 0u64
+    while ts_i < clusters.len() {
+        let step = settle_one_cluster_timestamp(mut doc, clusters[ts_i], ts_prev, ts_scale)
+        ts_prev = step.now
+        if step.changed {
+            ts_notes.push(ClusterTsNote { index: ts_i, prev_ns: step.prev_ns, orig_ns: step.orig_ns })
+            if step.grew {
+                ts_grew = true
+            }
+        }
+        ts_i = ts_i + 1
+    }
+    if ts_grew {
+        let ps_i = 1u64
+        while ps_i < clusters.len() {
+            let prev_full = element_full(mut doc, clusters[ps_i - 1])?
+            if find_id(doc, clusters[ps_i], matroska2.schema.PREV_SIZE_ID) is .Some(prev_id) {
+                set_existing_uint(mut doc, prev_id, prev_full.to_u64())
+            }
+            let _sized = element_full(mut doc, clusters[ps_i])?
+            ps_i = ps_i + 1
+        }
+        if cues_id is .Some(cid) {
+            retarget_cues_after_growth(mut doc, cid, clusters.clone(), old_cluster_sizes.clone())
+        }
+    }
+    if flags.live {
+        // Cite: WriteJunk(Output, 134) in place of the SeekHead, and an infinite segment.
+        settle_live_clusters(mut doc, clusters.clone(), flags.unsafe)?
+        let segment = ebml2.element.Document.create(mut doc, matroska2.schema.SEGMENT_ID, ebml2.context.KIND_MASTER)
+        ebml2.element.set_infinite(mut doc, segment)
+        ebml2.element.set_size_length(mut doc, segment, 0)
+        let head = head_bytes(mut doc, segment, false)?
+        sink_push(mut sink, dst_fd, head)?
+        sink_push(mut sink, dst_fd, live_junk_bytes())?
+    } else {
+        let seek_head = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_HEAD_ID, ebml2.context.KIND_MASTER)
+        if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, seek_head, true)
+        }
+        let void_elt = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VOID_ID, ebml2.context.KIND_VOID)
+        extra = EXTRA_SEEK_SPACE * 2
+        if tags is .None {
+            extra = extra + EXTRA_SEEK_SPACE
+        }
+        if attachments is .None {
+            extra = extra + EXTRA_SEEK_SPACE
+        }
+        if chapters is .None {
+            extra = extra + EXTRA_SEEK_SPACE
+        }
+        let _ok = ebml2.void.void_set_full_size(mut doc, void_elt, extra)
+        let size_len = if original_segment_data >= 0 {
+            ebml2.vint.coded_size_length(original_segment_data, 0, true)
+        } else {
+            8u8
+        }
+        let seg_id_len = ebml2.vint.id_length(matroska2.schema.SEGMENT_ID).to_i64()
+        let seg_data = head_full + seg_id_len + size_len.to_i64()
+        layout(mut doc, seek_head, void_elt, info_id, tracks, chapters, attachments, tags, cues_id, cue_refs.clone(), clusters.clone(), seg_data, flags.unsafe)?
+        let body_end = seg_data
+        body_end = body_end + element_full(mut doc, seek_head)?
+        body_end = body_end + element_full(mut doc, void_elt)?
+        body_end = body_end + element_full(mut doc, info_id)?
+        if tracks is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if chapters is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if attachments is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if tags is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if cues_id is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        let i = 0
+        while i < clusters.len() {
+            body_end = body_end + element_full(mut doc, clusters[i])?
+            i = i + 1
+        }
+        segment_data_size = body_end - seg_data
+        let segment = ebml2.element.Document.create(mut doc, matroska2.schema.SEGMENT_ID, ebml2.context.KIND_MASTER)
+        ebml2.element.force_size(mut doc, segment, segment_data_size)
+        let use_len = size_len
+        let minimal = ebml2.vint.coded_size_length(segment_data_size, 0, true)
+        if minimal > use_len {
+            use_len = minimal
+        }
+        ebml2.element.set_size_length(mut doc, segment, use_len)
+        let head = head_bytes(mut doc, segment, false)?
+        sink_push(mut sink, dst_fd, head)?
+        emit_node(mut doc, seek_head, false, src_fd, dst_fd, mut sink, chunk)?
+        emit_node(mut doc, void_elt, false, src_fd, dst_fd, mut sink, chunk)?
+    }
+    emit_node(mut doc, info_id, false, src_fd, dst_fd, mut sink, chunk)?
+    if tracks is .Some(id) {
+        emit_node(mut doc, id, false, src_fd, dst_fd, mut sink, chunk)?
+    }
+    if !flags.live {
+        if chapters is .Some(id) {
+            emit_node(mut doc, id, false, src_fd, dst_fd, mut sink, chunk)?
+        }
+        if attachments is .Some(id) {
+            emit_node(mut doc, id, false, src_fd, dst_fd, mut sink, chunk)?
+        }
+        if tags is .Some(id) {
+            emit_node(mut doc, id, false, src_fd, dst_fd, mut sink, chunk)?
+        }
+        if cues_id is .Some(id) {
+            emit_node(mut doc, id, false, src_fd, dst_fd, mut sink, chunk)?
+        }
+    }
+    let i = 0
+    while i < clusters.len() {
+        // Non-live clusters are placed at the output offset. Live clusters keep
+        // the source position. Cite: ShowProgress(EBML_ElementPosition, TotalSize).
+        let progress_at = sink.at.to_i64()
+        if flags.live {
+            progress_at = ebml2.element.element_position(doc, clusters[i])
+        }
+        show_progress(phases, phases, progress_at, total_size, flags.quiet)?
+        let note_i = 0u64
+        while note_i < ts_notes.len() {
+            if ts_notes[note_i].index == i {
+                emit_cluster_timestamp_warning(progress_at, ts_notes[note_i].prev_ns, ts_notes[note_i].orig_ns, flags.quiet)?
+            }
+            note_i = note_i + 1
+        }
+        emit_node(mut doc, clusters[i], false, src_fd, dst_fd, mut sink, chunk)?
+        i = i + 1
+    }
+    end_progress(phases, phases, flags.quiet)?
+    if !flags.live {
+        let prev_extra = 0i64
+        let ci = 0
+        while ci < clusters.len() {
+            if find_id(doc, clusters[ci], matroska2.schema.PREV_SIZE_ID) is .Some(prev) {
+                let full = ebml2.element.full_size(doc, prev, false)
+                if full > 0 {
+                    prev_extra = prev_extra + full
+                }
+            }
+            ci = ci + 1
+        }
+        // Cite mkclean.c:3307. Warn only when SegmentSize - ExtraSizeDiff - ExtraVoidSize
+        // exceeds the original segment. Print SegmentSize vs the original size.
+        let adjusted = segment_data_size - app_extra - prev_extra - extra
+        if !flags.quiet && original_segment_data >= 0 && adjusted > original_segment_data {
+            let bigger = "The segment written is bigger than the original ".clone()
+            bigger.push(i64_dec(segment_data_size))
+            bigger.push(" vs ")
+            bigger.push(i64_dec(original_segment_data))
+            bigger.push(" !\r\n")
+            write_err(bigger)?
+        }
+    }
+    if !flags.quiet {
+        let done = "Finished cleaning & optimizing \"".clone()
+        done.push(dst_name)
+        done.push("\"\r\n")
+        write_err(done)?
+    }
+}
+
+fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+    let parsed = parse_bytes(data, flags)?
+    if parsed.stop {
+        return RemuxOutput { code: parsed.code, bytes: [] }
+    }
+    let prep = prepare_doc(move parsed)?
+    if prep.stop {
+        return RemuxOutput { code: prep.code, bytes: [] }
+    }
+    render_prepared(move prep, dst_name)?
+}
+
+
+
 fn push_part(mut out: Vec<u8>, part: [u8]) {
     let i = 0u64
     while i < part.len() {
@@ -4801,7 +5798,7 @@ pub fn run_remux(src: str, dst: str, flags: Phase1Flags) -> i32 needs { std.sys.
     run_remux_buffered(src, dst, flags, 0, 0)?
 }
 
-pub fn run_remux_buffered(src: str, dst: str, flags: Phase1Flags, read_kib: i64, write_kib: i64) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run_remux_memory(src: str, dst: str, flags: Phase1Flags, read_kib: i64, write_kib: i64) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if same_path(src, dst) || same_inode(src, dst) {
         let msg = "Refusing to remux \"".clone()
         msg.push(src)
@@ -4848,6 +5845,315 @@ pub fn run_remux_buffered(src: str, dst: str, flags: Phase1Flags, read_kib: i64,
     set_output_mode(dst)?
     0
 }
+
+fn parse_fd(fd: std.os.Fd, file_len: u64, flags: Phase1Flags) -> ParseState needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+    let probe_n = if file_len < 32 { file_len } else { 32 }
+    if probe_n < 5 {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return stop_parse(-4)
+    }
+    let probe = read_within(fd, 0, probe_n, file_len)?
+    if !ebml2.parse.buffer_starts_with_ebml_head(probe) {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return stop_parse(-4)
+    }
+    let reg = ebml2.context.Registry.new()
+    matroska2.schema.register_matroska(mut reg)
+    let doc = ebml2.element.Document.new()
+    let found = scan_fd(mut doc, fd, file_len, 0, corec.error.INVALID_FILEPOS, false, reg, false)?
+    if found.found is .None {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return stop_parse(-4)
+    }
+    let head = match found.found {
+        .Some(id) => id,
+        .None => return stop_parse(-4),
+    }
+    if ebml2.element.Document.body(doc, head).ebml_id != ebml2.context.EBML_HEAD_ID {
+        write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
+        return stop_parse(-4)
+    }
+    load_value_fd(mut doc, head, fd, file_len, reg)?
+    let gate = classify_head(mut doc, head, flags)?
+    if gate.stop {
+        return stop_parse(gate.code)
+    }
+    if gate.profile == matroska2.schema.PROFILE_WEBM {
+        return stop_parse_fallback()
+    }
+    let flags = gate.flags
+    let profile = gate.profile
+    let src_profile = gate.src_profile
+    let head_end = ebml2.element.end_position(doc, head)
+    let scan = if head_end > 0 { head_end.to_u64() } else { 0 }
+    let segment = corec.node.NodeId { index: 0, generation: 0 }
+    let have_segment = false
+    let pos = scan
+    while pos < file_len {
+        let next = scan_fd(mut doc, fd, file_len, pos, corec.error.INVALID_FILEPOS, true, reg, true)?
+        if next.found is .None {
+            break
+        }
+        let elt = match next.found {
+            .Some(id) => id,
+            .None => break,
+        }
+        let eid = ebml2.element.Document.body(doc, elt).ebml_id
+        if eid == matroska2.schema.SEGMENT_ID {
+            segment = elt
+            have_segment = true
+            break
+        }
+        if eid == ebml2.context.EBML_VOID_ID || eid == ebml2.context.EBML_CRC_ID {
+            let end = ebml2.element.end_position(doc, elt)
+            if end <= pos.to_i64() {
+                break
+            }
+            pos = end.to_u64()
+            continue
+        }
+        break
+    }
+    if !have_segment {
+        return stop_parse(-5)
+    }
+    let seg_body = ebml2.element.Document.body(doc, segment)
+    let total_size = if seg_body.is_finite { seg_body.end_position } else { file_len.to_i64() }
+    let original_segment_data = if seg_body.is_finite && seg_body.data_size >= 0 { seg_body.data_size } else { -1 }
+    let phases: i32 = 2
+    if flags.unsafe {
+        phases = phases + 1
+    }
+    if !flags.live {
+        phases = phases + 1
+    }
+    let info: Option<corec.node.NodeId> = .None
+    let tracks: Option<corec.node.NodeId> = .None
+    let chapters: Option<corec.node.NodeId> = .None
+    let tags: Option<corec.node.NodeId> = .None
+    let attachments: Option<corec.node.NodeId> = .None
+    let clusters: Vec<corec.node.NodeId> = []
+    let source_cues: Option<corec.node.NodeId> = .None
+    let seg_limit = if seg_body.is_finite { seg_body.end_position } else { file_len.to_i64() }
+    let cursor = ebml2.element.data_position(doc, segment).to_u64()
+    while cursor < seg_limit.to_u64() && cursor < file_len {
+        let next_try: Option<ebml2.parse.FindResult> = try {
+            Option<ebml2.parse.FindResult>.Some(scan_fd(mut doc, fd, file_len, cursor, seg_limit, true, reg, true)?)
+        } catch {
+            ebml2.parse.ParseError.PastEof => .None,
+            ebml2.parse.ParseError.Invalid => .None,
+            _ => ?,
+        }
+        if next_try is .None {
+            break
+        }
+        let next = match next_try {
+            .Some(hit) => hit,
+            .None => break,
+        }
+        if next.upper_levels > 0 || next.found is .None {
+            break
+        }
+        let elt = match next.found {
+            .Some(id) => id,
+            .None => break,
+        }
+        show_progress(1, phases, ebml2.element.element_position(doc, elt), total_size, flags.quiet)?
+        let eid = ebml2.element.Document.body(doc, elt).ebml_id
+        if eid == matroska2.schema.INFO_ID || eid == matroska2.schema.TRACKS_ID || eid == matroska2.schema.CHAPTERS_ID || eid == matroska2.schema.TAGS_ID || eid == matroska2.schema.ATTACHMENTS_ID || eid == matroska2.schema.CLUSTER_ID || (eid == matroska2.schema.CUES_ID && flags.keep_cues && !flags.live) {
+            let loaded = try {
+                load_value_fd(mut doc, elt, fd, file_len, reg)?
+                true
+            } catch {
+                ebml2.parse.ParseError.PastEof => false,
+                ebml2.parse.ParseError.Invalid => false,
+                ebml2.scalar.ScalarError.Invalid => false,
+                ebml2.scalar.ScalarError.PastEof => false,
+                _ => ?,
+            }
+            if !loaded {
+                break
+            }
+        }
+        if eid == matroska2.schema.INFO_ID {
+            info = .Some(elt)
+        } else if eid == matroska2.schema.TRACKS_ID {
+            tracks = .Some(elt)
+        } else if eid == matroska2.schema.CHAPTERS_ID && !flags.live {
+            chapters = .Some(elt)
+        } else if eid == matroska2.schema.TAGS_ID && !flags.live {
+            tags = .Some(elt)
+        } else if eid == matroska2.schema.ATTACHMENTS_ID && !flags.live {
+            attachments = .Some(elt)
+        } else if eid == matroska2.schema.CLUSTER_ID {
+            delete_children_id(mut doc, elt, matroska2.schema.POSITION_ID)
+            delete_children_id(mut doc, elt, matroska2.schema.PREV_SIZE_ID)
+            clusters.push(elt)
+        } else if eid == matroska2.schema.CUES_ID && flags.keep_cues && !flags.live {
+            source_cues = .Some(elt)
+        } else {
+            delete_node(mut doc, elt)
+        }
+        let end = ebml2.element.end_position(doc, elt)
+        if end <= cursor.to_i64() {
+            break
+        }
+        cursor = end.to_u64()
+    }
+    ParseState {
+        stop: false,
+        code: 0,
+        fallback_memory: false,
+        doc: move doc,
+        reg: move reg,
+        flags: flags,
+        profile: profile,
+        src_profile: src_profile,
+        info: info,
+        tracks: tracks,
+        chapters: chapters,
+        tags: tags,
+        attachments: attachments,
+        clusters: move clusters,
+        source_cues: source_cues,
+        total_size: total_size,
+        original_segment_data: original_segment_data,
+        phases: phases,
+    }
+}
+
+fn run_remux_stream(src: str, dst: str, flags: Phase1Flags, read_kib: i64, write_kib: i64) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let src_fd = try {
+        std.sys.Fs.open(src, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_err(could_not_open(src, "reading"))?
+            return -2
+        },
+    }
+    let file_len = try {
+        std.sys.Fs.size(src_fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move src_fd)
+            write_err(could_not_open(src, "reading"))?
+            return -2
+        },
+    }
+    let webm = try {
+        peek_webm(src_fd, file_len)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move src_fd)
+            write_err(could_not_open(src, "reading"))?
+            return -2
+        },
+    }
+    if webm {
+        std.sys.Fs.close_quiet(move src_fd)
+        return run_remux_memory(src, dst, flags, read_kib, write_kib)?
+    }
+    let opened = try {
+        std.sys.Fs.write(dst, [])?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move src_fd)
+            write_err(could_not_open(dst, "writing"))?
+            return -3
+        },
+    }
+    if !opened {
+        std.sys.Fs.close_quiet(move src_fd)
+        return -3
+    }
+    let dst_fd = try {
+        std.sys.Fs.open(dst, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move src_fd)
+            erase_file(dst)?
+            write_err(could_not_open(dst, "writing"))?
+            return -3
+        },
+    }
+    let chunk = stream_chunk(read_kib, write_kib)
+    let parsed = try {
+        parse_fd(src_fd, file_len, flags)?
+    } catch {
+        u => {
+            std.sys.Fs.close_quiet(move dst_fd)
+            std.sys.Fs.close_quiet(move src_fd)
+            erase_file(dst)?
+            return -5
+        },
+    }
+    if parsed.fallback_memory {
+        std.sys.Fs.close_quiet(move dst_fd)
+        std.sys.Fs.close_quiet(move src_fd)
+        erase_file(dst)?
+        return run_remux_memory(src, dst, flags, read_kib, write_kib)?
+    }
+    if parsed.stop {
+        std.sys.Fs.close_quiet(move dst_fd)
+        std.sys.Fs.close_quiet(move src_fd)
+        if parsed.code < 0 {
+            erase_file(dst)?
+            return parsed.code
+        }
+        set_output_mode(dst)?
+        return parsed.code
+    }
+    let prep = try {
+        prepare_doc(move parsed)?
+    } catch {
+        u => {
+            std.sys.Fs.close_quiet(move dst_fd)
+            std.sys.Fs.close_quiet(move src_fd)
+            erase_file(dst)?
+            return -5
+        },
+    }
+    if prep.stop {
+        std.sys.Fs.close_quiet(move dst_fd)
+        std.sys.Fs.close_quiet(move src_fd)
+        if prep.code < 0 {
+            erase_file(dst)?
+            return prep.code
+        }
+        set_output_mode(dst)?
+        return prep.code
+    }
+    let wrote = try {
+        render_prepared_file(move prep, dst, src_fd, dst_fd, chunk)?
+        true
+    } catch {
+        u => false,
+    }
+    std.sys.Fs.close_quiet(move dst_fd)
+    std.sys.Fs.close_quiet(move src_fd)
+    if !wrote {
+        erase_file(dst)?
+        return -5
+    }
+    set_output_mode(dst)?
+    0
+}
+
+pub fn run_remux_buffered(src: str, dst: str, flags: Phase1Flags, read_kib: i64, write_kib: i64) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if same_path(src, dst) || same_inode(src, dst) {
+        let msg = "Refusing to remux \"".clone()
+        msg.push(src)
+        msg.push("\" over itself; source and destination are the same file\r\n")
+        write_err(msg)?
+        return -2
+    }
+    if streaming_eligible(flags) {
+        return run_remux_stream(src, dst, flags, read_kib, write_kib)?
+    }
+    run_remux_memory(src, dst, flags, read_kib, write_kib)?
+}
+
 
 pub fn fold_exit(code: i32) -> u8 {
     if code < 0 {
@@ -5721,5 +7027,193 @@ test "remux cue time keeps the presentation timestamp" {
         let cue_10009: [u8] = [0xB3u8, 0x82u8, 0x27u8, 0x19u8]
         assert bytes_has(out.bytes, cue_10010)
         assert !bytes_has(out.bytes, cue_10009)
+    }
+}
+
+fn push_repeat(mut out: Vec<u8>, byte: u8, n: u64) {
+    let i = 0u64
+    while i < n {
+        out.push(byte)
+        i = i + 1
+    }
+}
+
+fn big_simple(ts_hi: u8, ts_lo: u8, fill: u8, n: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0x81u8)
+    body.push(ts_hi)
+    body.push(ts_lo)
+    body.push(0x80u8)
+    push_repeat(mut body, fill, n)
+    wrap_el([0xA3u8], move body)
+}
+
+fn xiph_simple(n0: u64, n1: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0x81u8)
+    body.push(0x00u8)
+    body.push(0x00u8)
+    body.push(0x82u8)
+    body.push(0x01u8)
+    let left = n0
+    while left >= 255 {
+        body.push(0xFFu8)
+        left = left - 255
+    }
+    body.push(left.to_u8())
+    push_repeat(mut body, 0xAAu8, n0)
+    push_repeat(mut body, 0xBBu8, n1)
+    wrap_el([0xA3u8], move body)
+}
+
+fn cluster_one(ts: u64, move block: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_all(mut body, wrap_el([0xE7u8], move uint_payload(ts)))
+    push_all(mut body, block)
+    wrap_el([0x1Fu8, 0x43u8, 0xB6u8, 0x75u8], move body)
+}
+
+/// Three clusters, two of them sharing timestamp 0, plus a Cues element so
+/// --keep-cues takes the keep path. Payloads are larger than the stream prefix.
+fn streaming_fixture() -> Vec<u8> {
+    let cue_body: Vec<u8> = []
+    push_all(mut cue_body, wrap_el([0xB3u8], move uint_payload(0)))
+    let pos: Vec<u8> = []
+    push_all(mut pos, wrap_el([0xF7u8], move uint_payload(1)))
+    push_all(mut pos, wrap_el([0xF1u8], move uint_payload(1)))
+    push_all(mut cue_body, wrap_el([0xB7u8], move pos))
+    let cues = wrap_el([0xBBu8], move cue_body)
+    let body: Vec<u8> = []
+    push_all(mut body, hex_bytes("1549a966952ad7b1830f42404d80844c6176665741844c617666"))
+    push_all(mut body, hex_bytes("1654ae6b94ae92d7810173c581018381028686415f4f505553"))
+    push_all(mut body, wrap_el([0x1Cu8, 0x53u8, 0xBBu8, 0x6Bu8], move cues))
+    push_all(mut body, cluster_one(0, move big_simple(0, 0, 0x11u8, 5000)))
+    push_all(mut body, cluster_one(0, move xiph_simple(3000, 4000)))
+    push_all(mut body, cluster_one(5000, move big_simple(0, 0, 0x22u8, 4500)))
+    let file: Vec<u8> = []
+    push_all(mut file, hex_bytes("1a45dfa3934282886d6174726f736b614287810242858102"))
+    push_all(mut file, wrap_el([0x18u8, 0x53u8, 0x80u8, 0x67u8], move body))
+    file
+}
+
+fn first_mismatch(a: [u8], b: [u8]) -> i64 {
+    let n = a.len()
+    if b.len() < n {
+        n = b.len()
+    }
+    let i = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    if a.len() != b.len() {
+        return n.to_i64()
+    }
+    0 - 1
+}
+
+fn stream_matches(data: [u8], flags: Phase1Flags, read_kib: i64, write_kib: i64) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+    let quiet = flags.quiet
+    std.sys.Stdio.Capture.clear_stderr()
+    let raw = copy_bytes(data, 0, data.len())
+    let mem = transform(raw.clone(), "mem.mkv", flags)?
+    let mem_err = std.sys.Stdio.Capture.stderr_text()?
+    let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let src = std.test.TempDir.join(tmp, "src.mkv")?
+    let dst = std.test.TempDir.join(tmp, "dst.mkv")?
+    std.sys.Fs.write(src, raw)?
+    std.sys.Stdio.Capture.clear_stderr()
+    let code = run_remux_buffered(src, dst, flags, read_kib, write_kib)?
+    let file_err = std.sys.Stdio.Capture.stderr_text()?
+    if mem.code != code {
+        return 0 - 2
+    }
+    if code < 0 {
+        if std.sys.Fs.exists(dst)? {
+            return 0 - 3
+        }
+        return 0 - 1
+    }
+    let got = std.sys.Fs.read(dst)?
+    let diff = first_mismatch(mem.bytes, got)
+    if diff >= 0 {
+        return diff
+    }
+    if quiet && mem_err != file_err {
+        return 0 - 4
+    }
+    0 - 1
+}
+
+test "streaming stays off for rewrite modes" {
+    let plain = quiet_regression_flags()
+    assert streaming_eligible(plain)
+    let opt = quiet_regression_flags()
+    opt.optimize = true
+    assert streaming_eligible(opt) == false
+    let unopt = quiet_regression_flags()
+    unopt.unoptimize = true
+    assert streaming_eligible(unopt) == false
+    let remux = quiet_regression_flags()
+    remux.remux_flag = true
+    assert streaming_eligible(remux) == false
+    let alt = quiet_regression_flags()
+    alt.alt_3d = true
+    assert streaming_eligible(alt) == false
+    let comp = quiet_regression_flags()
+    comp.comp_algo = 0
+    assert streaming_eligible(comp) == false
+    let webm = quiet_regression_flags()
+    webm.doctype = 4
+    assert streaming_eligible(webm) == false
+    let live = quiet_regression_flags()
+    live.keep_cues = true
+    live.unsafe = true
+    live.live = true
+    assert streaming_eligible(live)
+}
+
+test "streaming default keep-cues unsafe and live match the memory bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let data = streaming_fixture()
+        assert data.len() > 16000
+        assert stream_matches(data.clone(), quiet_regression_flags(), 0, 0)? == 0 - 1
+        assert stream_matches(data.clone(), quiet_regression_flags(), 4, 4)? == 0 - 1
+        assert stream_matches(data.clone(), quiet_regression_flags(), 64, 64)? == 0 - 1
+        let keep = quiet_regression_flags()
+        keep.keep_cues = true
+        assert stream_matches(data.clone(), keep, 4, 4)? == 0 - 1
+        let unsafe_flags = quiet_regression_flags()
+        unsafe_flags.unsafe = true
+        assert stream_matches(data.clone(), unsafe_flags, 4, 4)? == 0 - 1
+        let live = quiet_regression_flags()
+        live.live = true
+        assert stream_matches(data.clone(), live, 4, 4)? == 0 - 1
+        let opt = quiet_regression_flags()
+        opt.optimize = true
+        assert stream_matches(data.clone(), opt, 4, 4)? == 0 - 1
+    }
+}
+
+test "streaming truncated and garbage inputs clean the partial output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let data = streaming_fixture()
+        let cut = copy_bytes(data, 0, data.len() - 30)
+        let flags = quiet_regression_flags()
+        assert stream_matches(cut, flags, 4, 4)? == 0 - 1
+        let garbage: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        let mem = transform(garbage.clone(), "g.mkv", flags)?
+        assert mem.code < 0
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let src = std.test.TempDir.join(tmp, "bad.mkv")?
+        let dst = std.test.TempDir.join(tmp, "out.mkv")?
+        std.sys.Fs.write(src, garbage)?
+        let code = run_remux_buffered(src, dst, flags, 4, 4)?
+        assert code == mem.code
+        assert std.sys.Fs.exists(dst)? == false
     }
 }

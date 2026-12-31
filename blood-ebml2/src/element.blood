@@ -21,6 +21,10 @@ pub struct ElementBody {
     date_ns: i64,
     text: str,
     bytes: Vec<u8>,
+    /// Unread payload tail. Set only when `bytes` is a prefix and the rest
+    /// still lives in the source file at `ext_off + bytes.len()`.
+    ext_on: bool = false,
+    ext_off: u64 = 0,
 }
 
 pub struct Document {
@@ -49,6 +53,8 @@ pub fn ElementBody.empty(ebml_id: u32, kind: u8) -> ElementBody {
         date_ns: 0,
         text: "",
         bytes: [],
+        ext_on: false,
+        ext_off: 0,
     }
 }
 
