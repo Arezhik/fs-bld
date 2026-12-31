@@ -1,0 +1,256 @@
+/// SeekHead read and write. Cite: MATROSKA_MetaSeekID, MATROSKA_MetaSeekIsClass,
+/// MATROSKA_MetaSeekPosInSegment, MATROSKA_MetaSeekAbsolutePos, and
+/// MATROSKA_MetaSeekUpdate in libmatroska2/matroskamain.c. The caller owns the
+/// Document. A Seek entry stores the target element id as the shortest
+/// big-endian EBML ID and the position relative to the Segment data start.
+/// Refs #46.
+namespace matroska2.seek
+
+pub struct SeekRef {
+    element_id: u32,
+    pos_in_segment: i64,
+}
+
+fn empty_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out
+}
+
+/// EBML_BufferToID. The marker in byte 0 selects a 1-, 2-, 3-, or 4-byte id.
+pub fn buffer_to_id(data: [u8]) -> u32 {
+    if data.len() == 0 {
+        return 0
+    }
+    let b0 = data[0].to_u32()
+    if (b0 & 0x80u32) != 0 {
+        return b0
+    }
+    if (b0 & 0x40u32) != 0 {
+        if data.len() < 2 {
+            return 0
+        }
+        return (b0 << 8) + data[1].to_u32()
+    }
+    if (b0 & 0x20u32) != 0 {
+        if data.len() < 3 {
+            return 0
+        }
+        return (b0 << 16) + (data[1].to_u32() << 8) + data[2].to_u32()
+    }
+    if (b0 & 0x10u32) != 0 {
+        if data.len() < 4 {
+            return 0
+        }
+        return (b0 << 24) + (data[1].to_u32() << 16) + (data[2].to_u32() << 8) + data[3].to_u32()
+    }
+    0
+}
+
+fn id_bytes(id: u32) -> Vec<u8> {
+    try {
+        ebml2.vint.write_ebml_id(id)?
+    } catch {
+        ebml2.vint.VintError.Invalid => empty_bytes(),
+        ebml2.vint.VintError.Truncated => empty_bytes(),
+    }
+}
+
+fn ensure_child(mut doc: ebml2.element.Document, parent: corec.node.NodeId, ebml_id: u32, kind: u8) -> corec.node.NodeId {
+    if ebml2.master.find_child(doc, parent, ebml_id) is .Some(found) {
+        return found
+    }
+    let id = ebml2.element.Document.create(mut doc, ebml_id, kind)
+    let _ = ebml2.element.append_child(mut doc, parent, id)
+    id
+}
+
+/// Matroska uints whose schema default is absent stay written, including 0.
+/// `set_uint` would otherwise treat 0 as the EBML unknown-id default and drop it.
+fn write_uint(mut doc: ebml2.element.Document, id: corec.node.NodeId, value: u64) {
+    ebml2.scalar.set_uint(mut doc, id, value)
+    let body = ebml2.element.Document.body(doc, id)
+    if matroska2.schema.default_uint(body.ebml_id) is .Some(default) {
+        body.is_default = value == default
+    } else {
+        body.is_default = false
+    }
+    body.value_is_set = true
+    ebml2.element.Document.set_body(mut doc, id, move body)
+}
+
+pub fn meta_seek_id(doc: ebml2.element.Document, seek: corec.node.NodeId) -> u32 {
+    if ebml2.master.find_child(doc, seek, matroska2.schema.SEEK_ID_ID) is .Some(id) {
+        let body = ebml2.element.Document.body(doc, id)
+        return buffer_to_id(body.bytes)
+    }
+    0
+}
+
+pub fn meta_seek_is_class(doc: ebml2.element.Document, seek: corec.node.NodeId, element_id: u32) -> bool {
+    meta_seek_id(doc, seek) == element_id
+}
+
+pub fn meta_seek_pos_in_segment(doc: ebml2.element.Document, seek: corec.node.NodeId) -> i64 {
+    if ebml2.master.find_child(doc, seek, matroska2.schema.SEEK_POSITION_ID) is .Some(id) {
+        return ebml2.element.Document.body(doc, id).uint_value.to_i64()
+    }
+    corec.error.INVALID_FILEPOS
+}
+
+/// `segment_data_pos` is EBML_ElementPositionData of the Segment. A missing
+/// SeekPosition stays INVALID_FILEPOS and is not added to the segment position.
+pub fn meta_seek_absolute_pos(doc: ebml2.element.Document, seek: corec.node.NodeId, segment_data_pos: i64) -> i64 {
+    let rel = meta_seek_pos_in_segment(doc, seek)
+    if rel == corec.error.INVALID_FILEPOS {
+        return corec.error.INVALID_FILEPOS
+    }
+    rel + segment_data_pos
+}
+
+/// Write SeekID and SeekPosition. `pos_in_segment` is already relative to the
+/// Segment data start. Cite: the write half of MATROSKA_MetaSeekUpdate.
+pub fn build_seek_entry(mut doc: ebml2.element.Document, seek: corec.node.NodeId, element_id: u32, pos_in_segment: i64) -> i32 {
+    if ebml2.element.Document.body(doc, seek).kind == ebml2.context.KIND_VOID {
+        return corec.error.ERR_NONE
+    }
+    if pos_in_segment < 0 {
+        return corec.error.ERR_INVALID_DATA
+    }
+    let bytes = id_bytes(element_id)
+    if bytes.len() == 0 {
+        return corec.error.ERR_INVALID_DATA
+    }
+    let seek_id = ensure_child(mut doc, seek, matroska2.schema.SEEK_ID_ID, ebml2.context.KIND_BINARY)
+    ebml2.scalar.set_binary(mut doc, seek_id, bytes)
+    let seek_pos = ensure_child(mut doc, seek, matroska2.schema.SEEK_POSITION_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, seek_pos, pos_in_segment.to_u64())
+    corec.error.ERR_NONE
+}
+
+/// `absolute_pos - segment_data_pos` is the SeekPosition C stores.
+/// INVALID_FILEPOS for the segment data position is "no Segment".
+pub fn meta_seek_update(mut doc: ebml2.element.Document, seek: corec.node.NodeId, element_id: u32, absolute_pos: i64, segment_data_pos: i64) -> i32 {
+    if segment_data_pos == corec.error.INVALID_FILEPOS {
+        return corec.error.ERR_INVALID_DATA
+    }
+    build_seek_entry(mut doc, seek, element_id, absolute_pos - segment_data_pos)
+}
+
+pub fn build_seek_head(mut doc: ebml2.element.Document, entries: Vec<SeekRef>) -> corec.node.NodeId {
+    let head = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_HEAD_ID, ebml2.context.KIND_MASTER)
+    for entry in entries {
+        let seek = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_ID, ebml2.context.KIND_MASTER)
+        let _ = ebml2.element.append_child(mut doc, head, seek)
+        let _ = build_seek_entry(mut doc, seek, entry.element_id, entry.pos_in_segment)
+    }
+    head
+}
+
+pub fn render_bytes(mut doc: ebml2.element.Document, id: corec.node.NodeId) -> Vec<u8> fails { ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let stream = corec.stream.MemStream.new()
+    let _ = ebml2.render.render(mut doc, id, mut stream, false, false)?
+    corec.stream.MemStream.as_slice(stream)
+}
+
+fn push_hex_byte(mut out: str, b: u64) {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4) & 0xF
+    let lo = b & 0xF
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+fn hex_of(data: [u8]) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    while i < data.len() {
+        push_hex_byte(mut out, data[i].to_u64())
+        i = i + 1
+    }
+    out
+}
+
+fn range_hex(data: [u8], start: u64, end: u64) -> str {
+    let out = "".clone()
+    let i = start
+    while i < end && i < data.len() {
+        push_hex_byte(mut out, data[i].to_u64())
+        i = i + 1
+    }
+    out
+}
+
+fn checksum_tree(mut doc: ebml2.element.Document, parent: corec.node.NodeId, each_child: bool) {
+    let _ = ebml2.master.use_checksum(mut doc, parent, true)
+    if !each_child {
+        return
+    }
+    let cur = ebml2.element.first_child(doc, parent)
+    while cur is .Some(id) {
+        let _ = ebml2.master.use_checksum(mut doc, id, true)
+        cur = ebml2.element.next_sibling(doc, id)
+    }
+}
+
+test "seek id and position round-trip and absolute position adds the segment" {
+    let doc = ebml2.element.Document.new()
+    let seek = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_ID, ebml2.context.KIND_MASTER)
+    assert meta_seek_id(doc, seek) == 0
+    assert meta_seek_pos_in_segment(doc, seek) == corec.error.INVALID_FILEPOS
+    assert meta_seek_absolute_pos(doc, seek, 37) == corec.error.INVALID_FILEPOS
+    assert build_seek_entry(mut doc, seek, matroska2.schema.INFO_ID, 203) == corec.error.ERR_NONE
+    assert meta_seek_id(doc, seek) == matroska2.schema.INFO_ID
+    assert meta_seek_is_class(doc, seek, matroska2.schema.INFO_ID)
+    assert meta_seek_is_class(doc, seek, matroska2.schema.TRACKS_ID) == false
+    assert meta_seek_pos_in_segment(doc, seek) == 203
+    assert meta_seek_absolute_pos(doc, seek, 37) == 240
+    assert meta_seek_update(mut doc, seek, matroska2.schema.CLUSTER_ID, 981, 37) == corec.error.ERR_NONE
+    assert meta_seek_id(doc, seek) == matroska2.schema.CLUSTER_ID
+    assert meta_seek_pos_in_segment(doc, seek) == 944
+    assert meta_seek_update(mut doc, seek, matroska2.schema.INFO_ID, 10, corec.error.INVALID_FILEPOS) == corec.error.ERR_INVALID_DATA
+    assert build_seek_entry(mut doc, seek, 0, 1) == corec.error.ERR_INVALID_DATA
+    let hole = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VOID_ID, ebml2.context.KIND_VOID)
+    assert build_seek_entry(mut doc, hole, matroska2.schema.INFO_ID, 1) == corec.error.ERR_NONE
+    assert meta_seek_id(doc, hole) == 0
+}
+
+test "one-byte and four-byte seek ids use the shortest marker form" {
+    let doc = ebml2.element.Document.new()
+    let seek = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_ID, ebml2.context.KIND_MASTER)
+    assert build_seek_entry(mut doc, seek, 0xECu32, 0) == corec.error.ERR_NONE
+    assert meta_seek_id(doc, seek) == 0xECu32
+    assert meta_seek_pos_in_segment(doc, seek) == 0
+    let bytes = render_bytes(mut doc, seek)?
+    assert hex_of(bytes) == "4dbb8853ab81ec53ac8100"
+}
+
+test "mkclean optimize seek head bytes match the corpus" provide { std.sys.Host } {
+    let doc = ebml2.element.Document.new()
+    let entries: Vec<SeekRef> = []
+    entries.push(SeekRef { element_id: matroska2.schema.INFO_ID, pos_in_segment: 203 })
+    entries.push(SeekRef { element_id: matroska2.schema.TRACKS_ID, pos_in_segment: 333 })
+    entries.push(SeekRef { element_id: matroska2.schema.TAGS_ID, pos_in_segment: 558 })
+    entries.push(SeekRef { element_id: matroska2.schema.CUES_ID, pos_in_segment: 778 })
+    entries.push(SeekRef { element_id: matroska2.schema.CLUSTER_ID, pos_in_segment: 944 })
+    let head = build_seek_head(mut doc, entries)
+    checksum_tree(mut doc, head, true)
+    let rendered = render_bytes(mut doc, head)?
+    let path = matroska2.repo_path("../blood-mkclean/test-corpus/test-mkclean-0.9-optimize.mkv")?
+    let file = std.sys.Fs.read(path)?
+    assert hex_of(rendered) == range_hex(file, 37, 152)
+}
+
+test "ffmpeg seek head bytes match the corpus" provide { std.sys.Host } {
+    let doc = ebml2.element.Document.new()
+    let entries: Vec<SeekRef> = []
+    entries.push(SeekRef { element_id: matroska2.schema.INFO_ID, pos_in_segment: 161 })
+    entries.push(SeekRef { element_id: matroska2.schema.TRACKS_ID, pos_in_segment: 239 })
+    entries.push(SeekRef { element_id: matroska2.schema.TAGS_ID, pos_in_segment: 480 })
+    entries.push(SeekRef { element_id: matroska2.schema.CUES_ID, pos_in_segment: 137520 })
+    let head = build_seek_head(mut doc, entries)
+    checksum_tree(mut doc, head, false)
+    let rendered = render_bytes(mut doc, head)?
+    let path = matroska2.repo_path("../blood-mkclean/test-corpus/test-ffmpeg-default.mkv")?
+    let file = std.sys.Fs.read(path)?
+    assert hex_of(rendered) == range_hex(file, 52, 122)
+}

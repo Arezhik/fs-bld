@@ -2,6 +2,9 @@
 /// `schema.blood` and `segment.blood`. Block lacing and clusters live in
 /// `block.blood` and `cluster.blood`. Track ContentEncoding and zlib or
 /// header-strip compression live in `track.blood` and `compress.blood`.
+/// SeekHead builders live in `seek.blood`. Cue points, cue order, and
+/// attachment filename order live in `cues.blood`.
+/// Cite: matroskamain.c MetaSeek, CuePoint, and attachment compare helpers.
 /// zlib uses deflate level 9. bzip2 and LZO1X stay Unsupported (Refs #47).
 /// Refs #46.
 namespace matroska2
