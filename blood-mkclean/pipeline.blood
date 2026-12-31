@@ -252,6 +252,10 @@ fn delete_children_id(mut doc: ebml2.element.Document, parent: corec.node.NodeId
 }
 
 fn uint_is_default(eid: u32, value: u64) -> bool {
+    // Cite: Matroska ContentEncodingScope default is 1. --optimize must omit it.
+    if eid == matroska2.schema.CONTENT_ENCODING_SCOPE_ID {
+        return value == 1
+    }
     if matroska2.schema.default_uint(eid) is .Some(d) {
         return value == d
     }
@@ -537,10 +541,31 @@ fn check_context_c(mut doc: ebml2.element.Document, id: corec.node.NodeId, reg: 
     }
 }
 
+/// Elements built after the file load (zlib ContentEncodingScope, for example)
+/// go through `set_uint`, which only knows EBML defaults. Mark Matroska schema
+/// defaults so render omits them. Never clear an existing default.
+fn remark_schema_default(mut doc: ebml2.element.Document, id: corec.node.NodeId) {
+    let body = ebml2.element.Document.body(doc, id)
+    let mark = false
+    if body.kind == ebml2.context.KIND_UINT && uint_is_default(body.ebml_id, body.uint_value) {
+        mark = true
+    } else if body.kind == ebml2.context.KIND_STRING && text_is_default(body.ebml_id, body.text.clone()) {
+        mark = true
+    } else if body.kind == ebml2.context.KIND_FLOAT && float_is_default(body.ebml_id, body.float_bits, body.float_width) {
+        mark = true
+    }
+    if mark {
+        let kept = ebml2.element.Document.body(doc, id)
+        kept.is_default = true
+        ebml2.element.Document.set_body(mut doc, id, move kept)
+    }
+}
+
 fn reduce_size(mut doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32, quiet: bool, unsafe: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     ebml2.element.set_size_length(mut doc, id, 0)
     let body = ebml2.element.Document.body(doc, id)
     if body.kind != ebml2.context.KIND_MASTER {
+        remark_schema_default(mut doc, id)
         return true
     }
     if unsafe {
@@ -1057,14 +1082,97 @@ fn attachment_has_uid(doc: ebml2.element.Document, attachments: corec.node.NodeI
     false
 }
 
+fn pow2_f64(exp: i64) -> f64 {
+    if exp == 0 {
+        return 1.0
+    }
+    if exp > 0 {
+        let value: f64 = 1.0
+        let i: i64 = 0
+        while i < exp {
+            value = value * 2.0
+            i = i + 1
+        }
+        return value
+    }
+    let value: f64 = 1.0
+    let i: i64 = 0
+    let n: i64 = 0 - exp
+    while i < n {
+        value = value * 0.5
+        i = i + 1
+    }
+    value
+}
+
+fn f64_from_bits(bits: u64) -> f64 {
+    let sign = (bits >> 63) & 1
+    let exp = ((bits >> 52) & 0x7FF).to_i64()
+    let frac = bits & 0x000FFFFFFFFFFFFF
+    if exp == 0 && frac == 0 {
+        return 0.0
+    }
+    if exp == 0x7FF {
+        return 0.0
+    }
+    let value = if exp == 0 {
+        (frac.to_f64() / pow2_f64(52)) * pow2_f64(0 - 1022)
+    } else {
+        (1.0 + (frac.to_f64() / pow2_f64(52))) * pow2_f64(exp - 1023)
+    }
+    if sign == 1 {
+        return 0.0 - value
+    }
+    value
+}
+
+fn f32_bits_to_f64(bits: u64) -> f64 {
+    let b = bits & 0xFFFFFFFF
+    let sign = (b >> 31) & 1
+    let exp = ((b >> 23) & 0xFF).to_i64()
+    let frac = b & 0x7FFFFF
+    if exp == 0 && frac == 0 {
+        return 0.0
+    }
+    if exp == 0xFF {
+        return 0.0
+    }
+    let value = if exp == 0 {
+        (frac.to_f64() / pow2_f64(23)) * pow2_f64(0 - 126)
+    } else {
+        (1.0 + (frac.to_f64() / pow2_f64(23))) * pow2_f64(exp - 127)
+    }
+    if sign == 1 {
+        return 0.0 - value
+    }
+    value
+}
+
+/// Numeric value of a float element. Width 4 is binary32, everything else binary64.
+fn float_number(doc: ebml2.element.Document, id: corec.node.NodeId) -> f64 {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.float_width == 4 {
+        return f32_bits_to_f64(body.float_bits)
+    }
+    if body.float_width == 8 || body.float_bits != 0 {
+        return f64_from_bits(body.float_bits)
+    }
+    0.0
+}
+
 struct CleanOne {
     kept: bool,
     profile: u32,
     alt_on: bool,
+    /// SamplingFrequency 0 removed this track. Its blocks must go too.
+    drop_blocks: bool,
+    /// Old left/right eye value that still needs a matching partner. 0 means none.
+    match_eye: u64,
 }
 
 fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, attachments: Option<corec.node.NodeId>, quiet: bool, mut profile: u32, src_profile: u32, alt_on: bool, alt_track: i64) -> CleanOne needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let dropped = CleanOne { kept: false, profile: profile, alt_on: alt_on }
+    let dropped = CleanOne { kept: false, profile: profile, alt_on: alt_on, drop_blocks: false, match_eye: 0 }
+    let match_eye = 0u64
     if find_id(doc, track, matroska2.schema.TRACK_NUMBER_ID) is .None {
         if !quiet {
             let msg = "The track at ".clone()
@@ -1255,6 +1363,8 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, at
                             msg.push(" eye to mono\r\n")
                             write_err(msg)?
                         }
+                        // Cite: mkclean.c looks forward for the opposite eye and builds TrackCombinePlanes.
+                        match_eye = value
                     }
                 }
             }
@@ -1281,14 +1391,34 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, at
             msg.push("\r\n")
             write_err(msg)?
             delete_node(mut doc, track)
-            return CleanOne { kept: false, profile: profile, alt_on: alt_here }
+            return CleanOne { kept: false, profile: profile, alt_on: alt_here, drop_blocks: false, match_eye: 0 }
         }
     }
     if find_id(doc, track, matroska2.schema.AUDIO_ID) is .Some(audio) {
-        if find_id(doc, audio, matroska2.schema.SAMPLING_FREQUENCY_ID) is .Some(freq) && find_id(doc, audio, matroska2.schema.OUTPUT_SAMPLING_FREQUENCY_ID) is .Some(out_freq) {
-            let a = ebml2.element.Document.body(doc, freq)
-            let b = ebml2.element.Document.body(doc, out_freq)
-            if a.float_bits == b.float_bits && a.float_width == b.float_width {
+        // Cite: mkclean.c CleanTracks sampling-frequency pass. Read CodecID here.
+        // C leaves CodecID uninitialized outside the WebM branch.
+        let codec = child_text(doc, track, matroska2.schema.CODEC_ID_ID)
+        let freq_id = find_id(doc, audio, matroska2.schema.SAMPLING_FREQUENCY_ID)
+        let freq_value = if freq_id is .Some(freq) { float_number(doc, freq) } else { 8000.0 }
+        if freq_id is .Some(_) && freq_value == 0.0 {
+            if !quiet {
+                let msg = "Invalid 0 SamplingFrequency value codec '".clone()
+                msg.push(codec)
+                msg.push("' for profile '")
+                msg.push(profile_c_name(profile))
+                msg.push("' in track ")
+                msg.push(u64_dec(number))
+                msg.push(", using the default value\r\n")
+                write_err(msg)?
+            }
+            // Vorbis rate guessing stays deferred (#47). Keep the track.
+            if codec != "A_VORBIS" {
+                delete_node(mut doc, track)
+                return CleanOne { kept: false, profile: profile, alt_on: alt_here, drop_blocks: true, match_eye: 0 }
+            }
+        }
+        if find_id(doc, audio, matroska2.schema.OUTPUT_SAMPLING_FREQUENCY_ID) is .Some(out_freq) {
+            if float_number(doc, out_freq) == freq_value {
                 delete_node(mut doc, out_freq)
             }
         }
@@ -1305,7 +1435,7 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, at
         }
     }
     reorder_track(mut doc, track)
-    CleanOne { kept: true, profile: profile, alt_on: alt_here }
+    CleanOne { kept: true, profile: profile, alt_on: alt_here, drop_blocks: false, match_eye: match_eye }
 }
 
 struct CleanTracks {
@@ -1314,7 +1444,189 @@ struct CleanTracks {
     alt_on: bool,
 }
 
-fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, attachments: Option<corec.node.NodeId>, quiet: bool, profile: u32, src_profile: u32, alt_on: bool, alt_track: i64) -> CleanTracks needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn has_track_value(doc: ebml2.element.Document, tracks: corec.node.NodeId, value: u64, eid: u32) -> bool {
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        if child_uint(doc, track, eid) is .Some(found) && found == value {
+            return true
+        }
+    }
+    false
+}
+
+fn clone_element(mut doc: ebml2.element.Document, id: corec.node.NodeId) -> corec.node.NodeId {
+    let body = ebml2.element.Document.body(doc, id)
+    let copy = ebml2.element.Document.create(mut doc, body.ebml_id, body.kind)
+    ebml2.element.Document.set_body(mut doc, copy, move body)
+    for child in kids(doc, id) {
+        let child_copy = clone_element(mut doc, child)
+        add_child(mut doc, copy, child_copy)
+    }
+    copy
+}
+
+fn make_master(mut doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32) -> corec.node.NodeId {
+    let id = ebml2.element.Document.create(mut doc, eid, ebml2.context.KIND_MASTER)
+    add_child(mut doc, parent, id)
+    id
+}
+
+fn opposite_eye(eye: u64) -> u64 {
+    if eye == OLD_STEREO_LEFT { OLD_STEREO_RIGHT } else { OLD_STEREO_LEFT }
+}
+
+fn eye_name(eye: u64) -> str {
+    if eye == OLD_STEREO_LEFT { "left" } else { "right" }
+}
+
+fn plane_type_for(eye: u64) -> u64 {
+    if eye == OLD_STEREO_LEFT { 0 } else { 1 }
+}
+
+fn video_eye_value(doc: ebml2.element.Document, track: corec.node.NodeId) -> Option<u64> {
+    if find_id(doc, track, matroska2.schema.VIDEO_ID) is .Some(video) {
+        if find_id(doc, video, matroska2.schema.STEREO_MODE_ID) is .Some(mode) {
+            return .Some(read_uint(doc, mode))
+        }
+        if find_id(doc, video, matroska2.schema.OLD_STEREO_MODE_ID) is .Some(mode) {
+            return .Some(read_uint(doc, mode))
+        }
+    }
+    .None
+}
+
+fn ensure_track_uid(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, track: corec.node.NodeId, next_uid: u64) -> (u64, u64) {
+    if find_id(doc, track, matroska2.schema.TRACK_UID_ID) is .Some(id) {
+        return (read_uint(doc, id), next_uid)
+    }
+    let uid = next_uid
+    while has_track_value(doc, tracks, uid, matroska2.schema.TRACK_UID_ID) {
+        uid = uid + 1
+    }
+    let _id = make_uint(mut doc, track, matroska2.schema.TRACK_UID_ID, uid)
+    (uid, uid + 1)
+}
+
+fn add_track_plane(mut doc: ebml2.element.Document, parent: corec.node.NodeId, uid: u64, kind: u64) {
+    let plane = make_master(mut doc, parent, matroska2.schema.TRACK_PLANE_ID)
+    let _uid = make_uint(mut doc, plane, matroska2.schema.TRACK_PLANE_UID_ID, uid)
+    let _kind = make_uint(mut doc, plane, matroska2.schema.TRACK_PLANE_TYPE_ID, kind)
+}
+
+fn delete_blocks_for_track(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, number: u64) {
+    let c = 0u64
+    while c < clusters.len() {
+        let children = kids(doc, clusters[c])
+        for child in children {
+            let eid = ebml2.element.Document.body(doc, child).ebml_id
+            if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+                if block_track(doc, child, true) == number {
+                    delete_node(mut doc, child)
+                }
+            } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                    if block_track(doc, block, false) == number {
+                        delete_node(mut doc, child)
+                    }
+                }
+            }
+        }
+        c = c + 1
+    }
+}
+
+/// Cite: mkclean.c CleanTracks eye pairing. Width and height are not compared.
+/// A hit copies the current track, then CleanTracks runs again from the start.
+fn combine_matching_eye(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, track: corec.node.NodeId, number: u64, eye: u64, quiet: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let want = opposite_eye(eye)
+    let cursor = ebml2.element.next_sibling(doc, track)
+    let other: Option<corec.node.NodeId> = .None
+    while cursor is .Some(id) {
+        if ebml2.element.Document.body(doc, id).ebml_id == matroska2.schema.TRACK_ENTRY_ID {
+            if video_eye_value(doc, id) is .Some(value) && value == want {
+                other = .Some(id)
+                break
+            }
+        }
+        cursor = ebml2.element.next_sibling(doc, id)
+    }
+    let side = eye_name(want)
+    if other is .None {
+        if !quiet {
+            let msg = "  could not find the matching ".clone()
+            msg.push(side)
+            msg.push(" track!\r\n")
+            write_err(msg)?
+        }
+        return false
+    }
+    let other_id = match other {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if !quiet {
+        let msg = "  turning matching ".clone()
+        msg.push(side)
+        msg.push(" eye to mono and creating a new combined track\r\n")
+        write_err(msg)?
+    }
+    if find_id(doc, other_id, matroska2.schema.VIDEO_ID) is .Some(video) {
+        let mode = if find_id(doc, video, matroska2.schema.STEREO_MODE_ID) is .Some(id) {
+            Option<corec.node.NodeId>.Some(id)
+        } else {
+            find_id(doc, video, matroska2.schema.OLD_STEREO_MODE_ID)
+        }
+        if mode is .Some(mode_id) {
+            set_existing_uint(mut doc, mode_id, STEREO_MONO)
+        }
+    }
+    let combined = clone_element(mut doc, track)
+    add_child(mut doc, tracks, combined)
+    let new_num = number + 1
+    while has_track_value(doc, tracks, new_num, matroska2.schema.TRACK_NUMBER_ID) {
+        new_num = new_num + 1
+    }
+    if find_id(doc, combined, matroska2.schema.TRACK_NUMBER_ID) is .Some(id) {
+        set_existing_uint(mut doc, id, new_num)
+    }
+    let new_uid = 1u64
+    while has_track_value(doc, tracks, new_uid, matroska2.schema.TRACK_UID_ID) {
+        new_uid = new_uid + 1
+    }
+    if find_id(doc, combined, matroska2.schema.TRACK_UID_ID) is .Some(id) {
+        set_existing_uint(mut doc, id, new_uid)
+    }
+    if find_id(doc, combined, matroska2.schema.FLAG_ENABLED_ID) is .Some(id) {
+        set_existing_uint(mut doc, id, 1)
+    }
+    delete_children_id(mut doc, combined, matroska2.schema.FLAG_LACING_ID)
+    delete_children_id(mut doc, combined, matroska2.schema.MIN_CACHE_ID)
+    delete_children_id(mut doc, combined, matroska2.schema.MAX_CACHE_ID)
+    delete_children_id(mut doc, combined, matroska2.schema.DEFAULT_DURATION_ID)
+    delete_children_id(mut doc, combined, matroska2.schema.TRACK_TIMESTAMP_SCALE_ID)
+    delete_children_id(mut doc, combined, matroska2.schema.MAX_BLOCK_ADDITION_ID_ID)
+    if find_id(doc, combined, matroska2.schema.CODEC_ID_ID) is .Some(id) {
+        set_existing_text(mut doc, id, "V_COMBINED")
+    } else {
+        let _id = make_text(mut doc, combined, matroska2.schema.CODEC_ID_ID, "V_COMBINED")
+    }
+    delete_children_id(mut doc, combined, matroska2.schema.CODEC_PRIVATE_ID)
+    delete_children_id(mut doc, combined, matroska2.schema.ATTACHMENT_LINK_ID)
+    delete_children_id(mut doc, combined, matroska2.schema.TRACK_TRANSLATE_ID)
+    let uid_state = ensure_track_uid(mut doc, tracks, track, new_uid + 1)
+    let current_uid = uid_state.0
+    let uid_state2 = ensure_track_uid(mut doc, tracks, other_id, uid_state.1)
+    let other_uid = uid_state2.0
+    let op = make_master(mut doc, combined, matroska2.schema.TRACK_OPERATION_ID)
+    let planes = make_master(mut doc, op, matroska2.schema.TRACK_COMBINE_PLANES_ID)
+    add_track_plane(mut doc, planes, current_uid, plane_type_for(eye))
+    add_track_plane(mut doc, planes, other_uid, plane_type_for(want))
+    true
+}
+
+fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, attachments: Option<corec.node.NodeId>, quiet: bool, profile: u32, src_profile: u32, alt_on: bool, alt_track: i64, clusters: Vec<corec.node.NodeId>, depth: u64) -> CleanTracks needs { std.sys.Stdio } fails { std.sys.IoError } {
     let list = kids(doc, tracks)
     let next_profile = profile
     let next_alt = alt_on
@@ -1322,9 +1634,19 @@ fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, atta
         if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
             continue
         }
+        let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
         let cleaned = clean_one_track(mut doc, track, attachments, quiet, mut next_profile, src_profile, next_alt, alt_track)?
         next_profile = cleaned.profile
         next_alt = cleaned.alt_on
+        if !cleaned.kept && cleaned.drop_blocks {
+            delete_blocks_for_track(mut doc, clusters.clone(), number)
+        }
+        if cleaned.kept && cleaned.match_eye != 0 && depth < 8 {
+            let combined = combine_matching_eye(mut doc, tracks, track, number, cleaned.match_eye, quiet)?
+            if combined {
+                return clean_tracks(mut doc, tracks, attachments, quiet, next_profile, src_profile, next_alt, alt_track, clusters.clone(), depth + 1)?
+            }
+        }
     }
     let left = false
     for track in kids(doc, tracks) {
@@ -3876,7 +4198,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         write_err("Warning: the source Segment has no Track Info section (can be a chapter file)\r\n")?
     }
     if tracks is .Some(track_id) {
-        let cleaned = clean_tracks(mut doc, track_id, attachments, flags.quiet, profile, src_profile, flags.alt_3d, flags.alt_track)?
+        let cleaned = clean_tracks(mut doc, track_id, attachments, flags.quiet, profile, src_profile, flags.alt_3d, flags.alt_track, clusters.clone(), 0)?
         if cleaned.code != 0 {
             write_err("No Tracks left to use!\r\n")?
             return RemuxOutput { code: cleaned.code, bytes: [] }
@@ -4883,5 +5205,231 @@ test "keep-cues multi-track cue point does not keep a stale cluster position" {
         let stale_b: [u8] = [0xF1u8, 0x82u8, 0x22u8, 0xB8u8]
         assert !bytes_has(out.bytes, stale_a)
         assert !bytes_has(out.bytes, stale_b)
+    }
+}
+
+fn ebml_head_v2() -> Vec<u8> {
+    hex_bytes("1a45dfa3934282886d6174726f736b614287810242858102")
+}
+
+fn info_lavf() -> Vec<u8> {
+    hex_bytes("1549a966952ad7b1830f42404d80844c6176665741844c617666")
+}
+
+fn mkv_with(move track_entries: Vec<u8>, move cluster: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_all(mut body, info_lavf())
+    push_all(mut body, wrap_el([0x16u8, 0x54u8, 0xAEu8, 0x6Bu8], move track_entries))
+    push_all(mut body, cluster)
+    let file: Vec<u8> = []
+    push_all(mut file, ebml_head_v2())
+    push_all(mut file, wrap_el([0x18u8, 0x53u8, 0x80u8, 0x67u8], move body))
+    file
+}
+
+fn track_shell(number: u64, uid: u64, kind: u64, codec_hex: str, move extra: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_all(mut body, wrap_el([0xD7u8], move uint_payload(number)))
+    push_all(mut body, wrap_el([0x73u8, 0xC5u8], move uint_payload(uid)))
+    push_all(mut body, wrap_el([0x83u8], move uint_payload(kind)))
+    push_all(mut body, wrap_el([0x86u8], move hex_bytes(codec_hex)))
+    push_all(mut body, extra)
+    wrap_el([0xAEu8], move body)
+}
+
+fn simple_block(track: u64, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((0x80u64 + track).to_u8())
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x80u8)
+    push_all(mut out, payload)
+    out
+}
+
+fn one_cluster(blocks: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_all(mut body, wrap_el([0xE7u8], move uint_payload(1)))
+    let i = 0u64
+    while i < blocks.len() {
+        push_all(mut body, wrap_el([0xA3u8], blocks[i].clone()))
+        i = i + 1
+    }
+    wrap_el([0x1Fu8, 0x43u8, 0xB6u8, 0x75u8], move body)
+}
+
+fn audio_box(move freq: Vec<u8>, have_freq: bool, move out_freq: Vec<u8>, have_out: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if have_freq {
+        push_all(mut body, wrap_el([0xB5u8], move freq))
+    }
+    if have_out {
+        push_all(mut body, wrap_el([0x78u8, 0xB5u8], move out_freq))
+    }
+    wrap_el([0xE1u8], move body)
+}
+
+fn video_eye(width: u64, height: u64, eye: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_all(mut body, wrap_el([0xB0u8], move uint_payload(width)))
+    push_all(mut body, wrap_el([0xBAu8], move uint_payload(height)))
+    push_all(mut body, wrap_el([0x53u8, 0xB9u8], move uint_payload(eye)))
+    wrap_el([0xE0u8], move body)
+}
+
+fn zero_f64() -> Vec<u8> {
+    hex_bytes("0000000000000000")
+}
+
+fn f64_48000() -> Vec<u8> {
+    hex_bytes("40e7700000000000")
+}
+
+fn f32_48000() -> Vec<u8> {
+    hex_bytes("473b8000")
+}
+
+fn f64_8000() -> Vec<u8> {
+    hex_bytes("40bf400000000000")
+}
+
+fn f64_96000() -> Vec<u8> {
+    hex_bytes("40f7700000000000")
+}
+
+/// Cite: mkclean --optimize on a subtitle track. ContentEncodings data is 6 bytes
+/// when ContentEncodingScope 1 is left at its schema default.
+test "optimize subtitle omits default ContentEncodingScope" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(true)
+        flags.optimize = true
+        let blocks: Vec<Vec<u8>> = []
+        blocks.push(simple_block(1, [0x11u8]))
+        let entries = track_shell(1, 1, 17, "535f48444d562f504753", hex_bytes(""))
+        let out = transform(mkv_with(move entries, move one_cluster(blocks)), "out.mkv", flags)?
+        assert out.code == 0
+        let packed: [u8] = [0x6Du8, 0x80u8, 0x86u8, 0x62u8, 0x40u8, 0x83u8, 0x50u8, 0x34u8, 0x80u8]
+        let scope: [u8] = [0x50u8, 0x32u8, 0x81u8, 0x01u8]
+        assert bytes_has(out.bytes, packed)
+        assert !bytes_has(out.bytes, scope)
+    }
+}
+
+test "output sampling frequency matches across float widths and the 8000 default" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(true)
+        let out_id: [u8] = [0x78u8, 0xB5u8]
+        let wide = audio_box(move f64_48000(), true, move f32_48000(), true)
+        let wide_track = track_shell(1, 1, 2, "415f4f505553", move wide)
+        let wide_blocks: Vec<Vec<u8>> = []
+        wide_blocks.push(simple_block(1, [0x11u8]))
+        let wide_out = transform(mkv_with(move wide_track, move one_cluster(wide_blocks)), "out.mkv", flags)?
+        assert wide_out.code == 0
+        assert !bytes_has(wide_out.bytes, out_id)
+        let implied = audio_box(move hex_bytes(""), false, move f64_8000(), true)
+        let implied_track = track_shell(1, 1, 2, "415f4f505553", move implied)
+        let implied_blocks: Vec<Vec<u8>> = []
+        implied_blocks.push(simple_block(1, [0x11u8]))
+        let implied_out = transform(mkv_with(move implied_track, move one_cluster(implied_blocks)), "out.mkv", flags)?
+        assert implied_out.code == 0
+        assert !bytes_has(implied_out.bytes, out_id)
+        let kept = audio_box(move f64_48000(), true, move f64_96000(), true)
+        let kept_track = track_shell(1, 1, 2, "415f4f505553", move kept)
+        let kept_blocks: Vec<Vec<u8>> = []
+        kept_blocks.push(simple_block(1, [0x11u8]))
+        let kept_out = transform(mkv_with(move kept_track, move one_cluster(kept_blocks)), "out.mkv", flags)?
+        assert kept_out.code == 0
+        assert bytes_has(kept_out.bytes, out_id)
+    }
+}
+
+test "zero sampling frequency drops a non-vorbis track and its blocks" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(false)
+        let bad = audio_box(move zero_f64(), true, move hex_bytes(""), false)
+        let good = audio_box(move f64_48000(), true, move hex_bytes(""), false)
+        let entries: Vec<u8> = []
+        push_all(mut entries, track_shell(1, 10, 2, "415f414143", move bad))
+        push_all(mut entries, track_shell(2, 20, 2, "415f4f505553", move good))
+        let blocks: Vec<Vec<u8>> = []
+        blocks.push(simple_block(1, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]))
+        blocks.push(simple_block(2, [0xCAu8, 0xFEu8, 0x01u8, 0x02u8]))
+        let out = transform(mkv_with(move entries, move one_cluster(blocks)), "out.mkv", flags)?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Invalid 0 SamplingFrequency value codec 'A_AAC' for profile 'matroska v2' in track 1, using the default value\r\n")
+        assert !bytes_has(out.bytes, [0x41u8, 0x5Fu8, 0x41u8, 0x41u8, 0x43u8])
+        assert bytes_has(out.bytes, [0x41u8, 0x5Fu8, 0x4Fu8, 0x50u8, 0x55u8, 0x53u8])
+        assert !bytes_has(out.bytes, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+        assert bytes_has(out.bytes, [0xCAu8, 0xFEu8, 0x01u8, 0x02u8])
+    }
+}
+
+test "zero sampling frequency keeps vorbis and warns with its codec id" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(false)
+        let audio = audio_box(move zero_f64(), true, move hex_bytes(""), false)
+        let entries = track_shell(1, 1, 2, "415f564f52424953", move audio)
+        let blocks: Vec<Vec<u8>> = []
+        blocks.push(simple_block(1, [0x11u8]))
+        let out = transform(mkv_with(move entries, move one_cluster(blocks)), "out.mkv", flags)?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Invalid 0 SamplingFrequency value codec 'A_VORBIS' for profile 'matroska v2' in track 1, using the default value\r\n")
+        assert bytes_has(out.bytes, [0x41u8, 0x5Fu8, 0x56u8, 0x4Fu8, 0x52u8, 0x42u8, 0x49u8, 0x53u8])
+    }
+}
+
+test "zero sampling frequency on the only track exits -19" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(false)
+        let audio = audio_box(move zero_f64(), true, move hex_bytes(""), false)
+        let entries = track_shell(1, 1, 2, "415f414143", move audio)
+        let blocks: Vec<Vec<u8>> = []
+        blocks.push(simple_block(1, [0x11u8]))
+        let out = transform(mkv_with(move entries, move one_cluster(blocks)), "out.mkv", flags)?
+        assert out.code == -19
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Invalid 0 SamplingFrequency value codec 'A_AAC' for profile 'matroska v2' in track 1, using the default value\r\n")
+        assert err.contains("No Tracks left to use!\r\n")
+    }
+}
+
+test "matching old stereo eyes become one combined track" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(false)
+        let left = video_eye(16, 16, 2)
+        let right = video_eye(32, 8, 1)
+        let entries: Vec<u8> = []
+        push_all(mut entries, track_shell(1, 10, 1, "565f565038", move left))
+        push_all(mut entries, track_shell(2, 20, 1, "565f565038", move right))
+        let blocks: Vec<Vec<u8>> = []
+        blocks.push(simple_block(1, [0x11u8]))
+        blocks.push(simple_block(2, [0x22u8]))
+        let out = transform(mkv_with(move entries, move one_cluster(blocks)), "out.mkv", flags)?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("  turning left eye to mono\r\n")
+        assert err.contains("  turning matching right eye to mono and creating a new combined track\r\n")
+        assert bytes_has(out.bytes, [0x56u8, 0x5Fu8, 0x43u8, 0x4Fu8, 0x4Du8, 0x42u8, 0x49u8, 0x4Eu8, 0x45u8, 0x44u8])
+        assert bytes_has(out.bytes, [0xE5u8, 0x81u8, 0x0Au8, 0xE6u8, 0x81u8, 0x00u8])
+        assert bytes_has(out.bytes, [0xE5u8, 0x81u8, 0x14u8, 0xE6u8, 0x81u8, 0x01u8])
+        assert bytes_has(out.bytes, [0xD7u8, 0x81u8, 0x03u8])
+    }
+}
+
+test "an unmatched old stereo eye warns with the missing side" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(false)
+        let left = video_eye(16, 16, 2)
+        let entries = track_shell(1, 10, 1, "565f565038", move left)
+        let blocks: Vec<Vec<u8>> = []
+        blocks.push(simple_block(1, [0x11u8]))
+        let out = transform(mkv_with(move entries, move one_cluster(blocks)), "out.mkv", flags)?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("  turning left eye to mono\r\n")
+        assert err.contains("  could not find the matching right track!\r\n")
+        assert !bytes_has(out.bytes, [0x56u8, 0x5Fu8, 0x43u8, 0x4Fu8, 0x4Du8, 0x42u8, 0x49u8, 0x4Eu8, 0x45u8, 0x44u8])
     }
 }
