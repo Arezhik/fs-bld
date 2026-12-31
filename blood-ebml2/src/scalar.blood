@@ -126,17 +126,16 @@ pub fn encode_date(seconds: i64) -> Vec<u8> fails { ScalarError } {
     fail ScalarError.Invalid
 }
 
+/// Empty and an all-zero 8-byte payload are datetime 0. Other lengths fail.
+/// Cite: ebmldate.c ReadData accepts DataSize 0 or 8, including a zero value.
 pub fn decode_date(data: [u8]) -> i64 fails { ScalarError } {
     if data.len() != 0 && data.len() != 8 {
         fail ScalarError.Invalid
     }
     if data.len() == 0 {
-        fail ScalarError.Invalid
+        return 0
     }
     let ns = decode_sint(data)?
-    if ns == 0 {
-        fail ScalarError.Invalid
-    }
     ns / 1000000000
 }
 
@@ -219,6 +218,25 @@ test "date 1 is 1000000000 ns and 0 is rejected" {
         ScalarError.PastEof => false,
     }
     assert rejected
+}
+
+test "decode date accepts empty and zero nanoseconds" {
+    assert decode_date([])? == 0
+    let zeros: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 {
+        zeros.push(0u8)
+        i = i + 1
+    }
+    assert decode_date(zeros)? == 0
+    let bad = try {
+        decode_date([0u8, 0u8])?
+        false
+    } catch {
+        ScalarError.Invalid => true,
+        ScalarError.PastEof => false,
+    }
+    assert bad
 }
 
 test "float bits and read scopes" {
