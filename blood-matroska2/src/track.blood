@@ -1,0 +1,573 @@
+/// TrackEntry helpers for timestamp scale and ContentEncoding.
+/// Cite: MATROSKA_TrackTimestampScale, MATROSKA_TrackGetBlockCompression,
+/// MATROSKA_TrackSetCompressionAlgo, MATROSKA_TrackSetCompressionHeader,
+/// MATROSKA_TrackSetCompressionNone, and the CodecPrivate zlib trial in
+/// UpdateDataSizeTrackEntry (matroskamain.c). bzip2 and LZO1X stay #47.
+/// `Track` is the TrackEntry node plus the CodecPrivate compression state C
+/// keeps on the track object. The caller owns the Document.
+pub struct Track {
+    id: corec.node.NodeId,
+    private_algo: i64,
+}
+
+pub fn track_add(mut doc: ebml2.element.Document) -> Track {
+    let id = ebml2.element.Document.create(mut doc, matroska2.schema.TRACK_ENTRY_ID, ebml2.context.KIND_MASTER)
+    Track { id: id, private_algo: comp_none() }
+}
+
+pub fn track_from(id: corec.node.NodeId) -> Track {
+    Track { id: id, private_algo: comp_none() }
+}
+
+fn empty_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out
+}
+
+fn element_allowed(id: u32, profile: u32) -> bool {
+    let cat = matroska2.schema.Catalog.new()
+    let found = cat.find(id)
+    if found is .Some(elt) {
+        return (elt.disabled_profile & profile) == 0
+    }
+    true
+}
+
+fn find_id(doc: ebml2.element.Document, parent: corec.node.NodeId, ebml_id: u32) -> Option<corec.node.NodeId> {
+    ebml2.master.find_child(doc, parent, ebml_id)
+}
+
+fn ensure_child(mut doc: ebml2.element.Document, parent: corec.node.NodeId, ebml_id: u32, kind: u8, profile: u32) -> Option<corec.node.NodeId> {
+    if !element_allowed(ebml_id, profile) {
+        return .None
+    }
+    let found = find_id(doc, parent, ebml_id)
+    if found is .Some(id) {
+        return .Some(id)
+    }
+    let id = ebml2.element.Document.create(mut doc, ebml_id, kind)
+    ebml2.element.append_child(mut doc, parent, id)
+    .Some(id)
+}
+
+fn delete_element(mut doc: ebml2.element.Document, id: corec.node.NodeId) {
+    corec.node.NodeTree.delete(mut doc.tree, id)
+}
+
+fn read_uint(doc: ebml2.element.Document, id: corec.node.NodeId) -> u64 {
+    let body = ebml2.element.Document.body(doc, id)
+    body.uint_value
+}
+
+fn read_bytes(doc: ebml2.element.Document, id: corec.node.NodeId) -> Vec<u8> {
+    let body = ebml2.element.Document.body(doc, id)
+    body.bytes
+}
+
+fn remove_encodings(mut doc: ebml2.element.Document, track: Track) -> bool {
+    let found = find_id(doc, track.id, matroska2.schema.CONTENT_ENCODINGS_ID)
+    if found is .Some(id) {
+        delete_element(mut doc, id)
+        return true
+    }
+    false
+}
+
+fn pow2_f64(exp: i64) -> f64 {
+    if exp == 0 {
+        return 1.0
+    }
+    if exp > 0 {
+        let value: f64 = 1.0
+        let i: i64 = 0
+        while i < exp {
+            value = value * 2.0
+            i = i + 1
+        }
+        return value
+    }
+    let value: f64 = 1.0
+    let i: i64 = 0
+    let n: i64 = 0 - exp
+    while i < n {
+        value = value * 0.5
+        i = i + 1
+    }
+    value
+}
+
+fn f64_from_bits(bits: u64) -> f64 {
+    let sign = (bits >> 63) & 1
+    let exp = ((bits >> 52) & 0x7FF).to_i64()
+    let frac = bits & 0x000FFFFFFFFFFFFF
+    if exp == 0 && frac == 0 {
+        return 0.0
+    }
+    if exp == 0x7FF {
+        return 0.0
+    }
+    let value = if exp == 0 {
+        (frac.to_f64() / pow2_f64(52)) * pow2_f64(0 - 1022)
+    } else {
+        (1.0 + (frac.to_f64() / pow2_f64(52))) * pow2_f64(exp - 1023)
+    }
+    if sign == 1 {
+        return 0.0 - value
+    }
+    value
+}
+
+fn f32_bits_to_f64(bits: u64) -> f64 {
+    let b = bits & 0xFFFFFFFF
+    let sign = (b >> 31) & 1
+    let exp = ((b >> 23) & 0xFF).to_i64()
+    let frac = b & 0x7FFFFF
+    if exp == 0 && frac == 0 {
+        return 0.0
+    }
+    if exp == 0xFF {
+        return 0.0
+    }
+    let value = if exp == 0 {
+        (frac.to_f64() / pow2_f64(23)) * pow2_f64(0 - 126)
+    } else {
+        (1.0 + (frac.to_f64() / pow2_f64(23))) * pow2_f64(exp - 127)
+    }
+    if sign == 1 {
+        return 0.0 - value
+    }
+    value
+}
+
+pub fn track_timestamp_scale(doc: ebml2.element.Document, track: Track) -> f64 {
+    let found = find_id(doc, track.id, matroska2.schema.TRACK_TIMESTAMP_SCALE_ID)
+    if found is .None {
+        return 1.0
+    }
+    if found is .Some(id) {
+        let body = ebml2.element.Document.body(doc, id)
+        if body.float_width == 4 {
+            return f32_bits_to_f64(body.float_bits)
+        }
+        if body.float_width == 8 || body.float_bits != 0 {
+            return f64_from_bits(body.float_bits)
+        }
+    }
+    1.0
+}
+
+pub fn track_content_scope(doc: ebml2.element.Document, track: Track) -> u64 {
+    let encodings = find_id(doc, track.id, matroska2.schema.CONTENT_ENCODINGS_ID)
+    if encodings is .None {
+        return 0
+    }
+    if encodings is .Some(encodings_id) {
+        let encoding = find_id(doc, encodings_id, matroska2.schema.CONTENT_ENCODING_ID)
+        if encoding is .Some(encoding_id) {
+            let scope = find_id(doc, encoding_id, matroska2.schema.CONTENT_ENCODING_SCOPE_ID)
+            if scope is .Some(scope_id) {
+                return read_uint(doc, scope_id)
+            }
+        }
+    }
+    0
+}
+
+pub fn track_get_block_compression(doc: ebml2.element.Document, track: Track, profile: u32) -> i64 {
+    if !element_allowed(matroska2.schema.CONTENT_COMPRESSION_ID, profile) {
+        return comp_none()
+    }
+    let encodings = find_id(doc, track.id, matroska2.schema.CONTENT_ENCODINGS_ID)
+    if encodings is .None {
+        return comp_none()
+    }
+    let .Some(encodings_id) = encodings else {
+        return comp_none()
+    }
+    let encoding = find_id(doc, encodings_id, matroska2.schema.CONTENT_ENCODING_ID)
+    if encoding is .None {
+        return comp_none()
+    }
+    let .Some(encoding_id) = encoding else {
+        return comp_none()
+    }
+    let scope_val = if find_id(doc, encoding_id, matroska2.schema.CONTENT_ENCODING_SCOPE_ID) is .Some(scope_id) {
+        read_uint(doc, scope_id)
+    } else {
+        scope_block()
+    }
+    if (scope_val & scope_block()) == 0 {
+        return comp_none()
+    }
+    let compression = find_id(doc, encoding_id, matroska2.schema.CONTENT_COMPRESSION_ID)
+    if compression is .None {
+        return comp_none()
+    }
+    let .Some(compression_id) = compression else {
+        return comp_none()
+    }
+    if find_id(doc, compression_id, matroska2.schema.CONTENT_COMP_ALGO_ID) is .Some(algo_id) {
+        return read_uint(doc, algo_id).to_i64()
+    }
+    comp_zlib()
+}
+
+pub fn track_get_compression_header(doc: ebml2.element.Document, track: Track) -> Vec<u8> {
+    if track_get_block_compression(doc, track, 0) != comp_headerstrip() {
+        return empty_bytes()
+    }
+    let encodings = find_id(doc, track.id, matroska2.schema.CONTENT_ENCODINGS_ID)
+    let .Some(encodings_id) = encodings else {
+        return empty_bytes()
+    }
+    let encoding = find_id(doc, encodings_id, matroska2.schema.CONTENT_ENCODING_ID)
+    let .Some(encoding_id) = encoding else {
+        return empty_bytes()
+    }
+    let compression = find_id(doc, encoding_id, matroska2.schema.CONTENT_COMPRESSION_ID)
+    let .Some(compression_id) = compression else {
+        return empty_bytes()
+    }
+    let settings = find_id(doc, compression_id, matroska2.schema.CONTENT_COMP_SETTINGS_ID)
+    let .Some(settings_id) = settings else {
+        return empty_bytes()
+    }
+    read_bytes(doc, settings_id)
+}
+
+pub fn track_set_compression_algo(mut doc: ebml2.element.Document, track: Track, scope: u64, profile: u32, algo: i64) -> bool {
+    let had = remove_encodings(mut doc, track)
+    if scope == 0 {
+        return had
+    }
+    let .Some(encodings) = ensure_child(mut doc, track.id, matroska2.schema.CONTENT_ENCODINGS_ID, ebml2.context.KIND_MASTER, profile) else {
+        return had
+    }
+    let .Some(encoding) = ensure_child(mut doc, encodings, matroska2.schema.CONTENT_ENCODING_ID, ebml2.context.KIND_MASTER, profile) else {
+        return had
+    }
+    let .Some(scope_id) = ensure_child(mut doc, encoding, matroska2.schema.CONTENT_ENCODING_SCOPE_ID, ebml2.context.KIND_UINT, profile) else {
+        return had
+    }
+    ebml2.scalar.set_uint(mut doc, scope_id, scope)
+    let .Some(compression) = ensure_child(mut doc, encoding, matroska2.schema.CONTENT_COMPRESSION_ID, ebml2.context.KIND_MASTER, profile) else {
+        return had
+    }
+    let .Some(algo_id) = ensure_child(mut doc, compression, matroska2.schema.CONTENT_COMP_ALGO_ID, ebml2.context.KIND_UINT, profile) else {
+        return had
+    }
+    if algo >= 0 {
+        ebml2.scalar.set_uint(mut doc, algo_id, algo.to_u64())
+    }
+    had
+}
+
+pub fn track_set_compression_header(mut doc: ebml2.element.Document, track: Track, header: Vec<u8>, profile: u32) -> bool {
+    let had = remove_encodings(mut doc, track)
+    if header.len() == 0 {
+        return had
+    }
+    let .Some(encodings) = ensure_child(mut doc, track.id, matroska2.schema.CONTENT_ENCODINGS_ID, ebml2.context.KIND_MASTER, profile) else {
+        return had
+    }
+    let .Some(encoding) = ensure_child(mut doc, encodings, matroska2.schema.CONTENT_ENCODING_ID, ebml2.context.KIND_MASTER, profile) else {
+        return had
+    }
+    let .Some(compression) = ensure_child(mut doc, encoding, matroska2.schema.CONTENT_COMPRESSION_ID, ebml2.context.KIND_MASTER, profile) else {
+        return had
+    }
+    let .Some(algo_id) = ensure_child(mut doc, compression, matroska2.schema.CONTENT_COMP_ALGO_ID, ebml2.context.KIND_UINT, profile) else {
+        return had
+    }
+    ebml2.scalar.set_uint(mut doc, algo_id, comp_headerstrip().to_u64())
+    let .Some(settings) = ensure_child(mut doc, compression, matroska2.schema.CONTENT_COMP_SETTINGS_ID, ebml2.context.KIND_BINARY, profile) else {
+        return had
+    }
+    ebml2.scalar.set_binary(mut doc, settings, header)
+    had
+}
+
+pub fn track_set_compression_none(mut doc: ebml2.element.Document, track: Track) -> bool {
+    remove_encodings(mut doc, track)
+}
+
+pub fn track_private_algo(track: Track) -> i64 {
+    track.private_algo
+}
+
+pub fn track_set_codec_private(mut doc: ebml2.element.Document, track: Track, data: Vec<u8>) {
+    let .Some(id) = ensure_child(mut doc, track.id, matroska2.schema.CODEC_PRIVATE_ID, ebml2.context.KIND_BINARY, 0) else {
+        return
+    }
+    ebml2.scalar.set_binary(mut doc, id, data)
+}
+
+pub fn track_codec_private(doc: ebml2.element.Document, track: Track) -> Vec<u8> {
+    let found = find_id(doc, track.id, matroska2.schema.CODEC_PRIVATE_ID)
+    if found is .Some(id) {
+        return read_bytes(doc, id)
+    }
+    empty_bytes()
+}
+
+pub fn track_sync_codec_private(mut doc: ebml2.element.Document, mut track: Track, profile: u32) {
+    let desired = comp_none()
+    let scope_id: Option<corec.node.NodeId> = .None
+    let encodings = find_id(doc, track.id, matroska2.schema.CONTENT_ENCODINGS_ID)
+    if encodings is .Some(encodings_id) {
+        let encoding = find_id(doc, encodings_id, matroska2.schema.CONTENT_ENCODING_ID)
+        if encoding is .Some(encoding_id) {
+            let compression = find_id(doc, encoding_id, matroska2.schema.CONTENT_COMPRESSION_ID)
+            if compression is .Some(compression_id) && element_allowed(matroska2.schema.CONTENT_COMPRESSION_ID, profile) {
+                let scope = find_id(doc, encoding_id, matroska2.schema.CONTENT_ENCODING_SCOPE_ID)
+                if scope is .Some(found_scope) {
+                    scope_id = .Some(found_scope)
+                    if (read_uint(doc, found_scope) & scope_private()) != 0 {
+                        if find_id(doc, compression_id, matroska2.schema.CONTENT_COMP_ALGO_ID) is .Some(algo_id) {
+                            desired = read_uint(doc, algo_id).to_i64()
+                        } else {
+                            desired = comp_zlib()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if desired == track.private_algo {
+        return
+    }
+    if track.private_algo == comp_none() {
+        if desired == comp_zlib() {
+            let private_el = find_id(doc, track.id, matroska2.schema.CODEC_PRIVATE_ID)
+            if private_el is .Some(private_id) {
+                let raw = read_bytes(doc, private_id)
+                let compressed = try compress_frame_zlib(raw)
+                if compressed is .Ok(bytes) {
+                    if bytes.len() <= raw.len() {
+                        ebml2.scalar.set_binary(mut doc, private_id, bytes)
+                        track.private_algo = comp_zlib()
+                    }
+                }
+            }
+        }
+        if track.private_algo == comp_none() {
+            if scope_id is .Some(found_scope) {
+                let cleared = read_uint(doc, found_scope) ^ scope_private()
+                ebml2.scalar.set_uint(mut doc, found_scope, cleared)
+            }
+        }
+        return
+    }
+    if track.private_algo == comp_zlib() {
+        let private_el = find_id(doc, track.id, matroska2.schema.CODEC_PRIVATE_ID)
+        if private_el is .None {
+            track.private_algo = comp_none()
+            return
+        }
+        if private_el is .Some(private_id) {
+            let stored = read_bytes(doc, private_id)
+            let plain = try uncompress_frame_zlib(stored)
+            if plain is .Ok(bytes) {
+                ebml2.scalar.set_binary(mut doc, private_id, bytes)
+                track.private_algo = comp_none()
+            }
+        }
+    }
+}
+
+fn track_test_set_scale(mut doc: ebml2.element.Document, track: Track, bits: u64, width: u8) {
+    let .Some(id) = ensure_child(mut doc, track.id, matroska2.schema.TRACK_TIMESTAMP_SCALE_ID, ebml2.context.KIND_FLOAT, 0) else {
+        return
+    }
+    let body = ebml2.element.Document.body(doc, id)
+    body.float_bits = bits
+    body.float_width = width
+    body.value_is_set = true
+    ebml2.element.Document.set_body(mut doc, id, body)
+}
+
+fn nal_header() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x01)
+    out
+}
+
+fn track_sample_hi() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x68)
+    out.push(0x69)
+    out
+}
+
+fn track_sample_repeat_a() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 40 {
+        out.push(0x61)
+        i = i + 1
+    }
+    out
+}
+
+fn track_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+test "track timestamp scale defaults to 1.0" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    assert track_timestamp_scale(doc, track) == 1.0
+}
+
+test "track timestamp scale reads float64 and float32 bits" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    track_test_set_scale(mut doc, track, 0x4000000000000000, 8)
+    assert track_timestamp_scale(doc, track) == 2.0
+    track_test_set_scale(mut doc, track, 0x3F800000, 4)
+    assert track_timestamp_scale(doc, track) == 1.0
+}
+
+test "block compression is none without ContentEncodings" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    assert track_get_block_compression(doc, track, 0) == comp_none()
+}
+
+test "set compression algo records scope and zlib" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    let had = track_set_compression_algo(mut doc, track, scope_block(), 0, comp_zlib())
+    assert had == false
+    assert track_get_block_compression(doc, track, 0) == comp_zlib()
+    assert track_content_scope(doc, track) == scope_block()
+    let again = track_set_compression_algo(mut doc, track, scope_block() + scope_private(), 0, comp_zlib())
+    assert again == true
+    assert track_get_block_compression(doc, track, 0) == comp_zlib()
+    assert track_content_scope(doc, track) == scope_block() + scope_private()
+}
+
+test "private-only scope is not block compression" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    track_set_compression_algo(mut doc, track, scope_private(), 0, comp_zlib())
+    assert track_get_block_compression(doc, track, 0) == comp_none()
+    assert track_content_scope(doc, track) == scope_private()
+}
+
+test "scope 0 clears ContentEncodings" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    track_set_compression_algo(mut doc, track, scope_block(), 0, comp_zlib())
+    let had = track_set_compression_algo(mut doc, track, 0, 0, comp_zlib())
+    assert had == true
+    assert track_get_block_compression(doc, track, 0) == comp_none()
+    assert track_content_scope(doc, track) == 0
+}
+
+test "header strip stores ContentCompSettings and reads them back" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    let header = nal_header()
+    let had = track_set_compression_header(mut doc, track, header.clone(), 0)
+    assert had == false
+    assert track_get_block_compression(doc, track, 0) == comp_headerstrip()
+    assert track_bytes_eq(track_get_compression_header(doc, track), header)
+    let replaced = track_set_compression_header(mut doc, track, track_sample_hi(), 0)
+    assert replaced == true
+    assert track_bytes_eq(track_get_compression_header(doc, track), track_sample_hi())
+}
+
+test "empty compression header removes ContentEncodings" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    track_set_compression_header(mut doc, track, nal_header(), 0)
+    let had = track_set_compression_header(mut doc, track, track_sample_hi().slice(0, 0), 0)
+    assert had == true
+    assert track_get_block_compression(doc, track, 0) == comp_none()
+    assert track_get_compression_header(doc, track).len() == 0
+}
+
+test "set compression none removes encodings once" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    assert track_set_compression_none(mut doc, track) == false
+    track_set_compression_algo(mut doc, track, scope_block(), 0, comp_zlib())
+    assert track_set_compression_none(mut doc, track) == true
+    assert track_get_block_compression(doc, track, 0) == comp_none()
+    assert track_set_compression_none(mut doc, track) == false
+}
+
+test "codec private zlib replaces bytes only when the compressed form fits" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    let raw = track_sample_repeat_a()
+    track_set_codec_private(mut doc, track, raw.clone())
+    track_set_compression_algo(mut doc, track, scope_block() + scope_private(), 0, comp_zlib())
+    assert track_private_algo(track) == comp_none()
+    track_sync_codec_private(mut doc, mut track, 0)
+    assert track_private_algo(track) == comp_zlib()
+    assert track_content_scope(doc, track) == scope_block() + scope_private()
+    let stored = track_codec_private(doc, track)
+    assert stored.len() < raw.len()
+    assert stored.len() >= 2
+    assert stored[0] == 0x78
+    assert stored[1] == 0xDA
+    let back = try uncompress_frame_zlib(stored)
+    assert back is .Ok
+    if back is .Ok(plain) {
+        assert track_bytes_eq(plain, raw)
+    }
+}
+
+test "codec private zlib leaves short buffers raw and clears SCOPE_PRIVATE" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    let raw = track_sample_hi()
+    track_set_codec_private(mut doc, track, raw.clone())
+    track_set_compression_algo(mut doc, track, scope_block() + scope_private(), 0, comp_zlib())
+    track_sync_codec_private(mut doc, mut track, 0)
+    assert track_private_algo(track) == comp_none()
+    assert track_bytes_eq(track_codec_private(doc, track), raw)
+    assert track_content_scope(doc, track) == scope_block()
+    assert track_get_block_compression(doc, track, 0) == comp_zlib()
+}
+
+test "clearing SCOPE_PRIVATE uncompresses a zlib CodecPrivate" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    let raw = track_sample_repeat_a()
+    track_set_codec_private(mut doc, track, raw.clone())
+    track_set_compression_algo(mut doc, track, scope_private(), 0, comp_zlib())
+    track_sync_codec_private(mut doc, mut track, 0)
+    assert track_private_algo(track) == comp_zlib()
+    track_set_compression_none(mut doc, track)
+    track_sync_codec_private(mut doc, mut track, 0)
+    assert track_private_algo(track) == comp_none()
+    assert track_bytes_eq(track_codec_private(doc, track), raw)
+}
+
+test "headerstrip with SCOPE_PRIVATE does not zlib-compress CodecPrivate" {
+    let doc = ebml2.element.Document.new()
+    let track = track_add(mut doc)
+    let raw = track_sample_repeat_a()
+    track_set_codec_private(mut doc, track, raw.clone())
+    track_set_compression_algo(mut doc, track, scope_block() + scope_private(), 0, comp_headerstrip())
+    track_sync_codec_private(mut doc, mut track, 0)
+    assert track_private_algo(track) == comp_none()
+    assert track_bytes_eq(track_codec_private(doc, track), raw)
+    assert track_content_scope(doc, track) == scope_block()
+    assert track_get_block_compression(doc, track, 0) == comp_headerstrip()
+}
