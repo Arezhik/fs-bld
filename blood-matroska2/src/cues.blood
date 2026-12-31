@@ -1,0 +1,503 @@
+/// Cue points and attachment order. Cite: MATROSKA_CueTrackNum,
+/// MATROSKA_CueTimestamp, MATROSKA_CuePosInSegment, MATROSKA_CuePointUpdate,
+/// MATROSKA_CuesSort, MATROSKA_CuesGetTimestampStart, MATROSKA_AttachmentSort,
+/// CmpCuePoint, and CmpAttachedFile in libmatroska2/matroskamain.c.
+/// The caller owns the Document. CueTime is the unscaled integer C writes
+/// (block timestamp divided by TimestampScale). `cue_timestamp` multiplies
+/// that integer by the segment scale. A missing track number is 65535, the
+/// uint16 value of C's `return -1`. A missing cluster position is
+/// INVALID_TIMESTAMP, matching the C return. Refs #46.
+namespace matroska2.cues
+
+pub const DEFAULT_TIMESTAMP_SCALE: u64 = 1000000
+
+pub struct CueUpdate {
+    time: u64,
+    track: u64,
+    cluster_pos: u64,
+    block_number: Option<u64>,
+    relative_pos: Option<u64>,
+    duration: Option<u64>,
+}
+
+fn empty_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out
+}
+
+fn element_allowed(id: u32, profile: u32) -> bool {
+    let cat = matroska2.schema.Catalog.new()
+    if cat.find(id) is .Some(elt) {
+        return (elt.disabled_profile & profile) == 0
+    }
+    true
+}
+
+fn ensure_child(mut doc: ebml2.element.Document, parent: corec.node.NodeId, ebml_id: u32, kind: u8) -> corec.node.NodeId {
+    if ebml2.master.find_child(doc, parent, ebml_id) is .Some(found) {
+        return found
+    }
+    let id = ebml2.element.Document.create(mut doc, ebml_id, kind)
+    let _ = ebml2.element.append_child(mut doc, parent, id)
+    id
+}
+
+fn write_uint(mut doc: ebml2.element.Document, id: corec.node.NodeId, value: u64) {
+    ebml2.scalar.set_uint(mut doc, id, value)
+    let body = ebml2.element.Document.body(doc, id)
+    if matroska2.schema.default_uint(body.ebml_id) is .Some(default) {
+        body.is_default = value == default
+    } else {
+        body.is_default = false
+    }
+    body.value_is_set = true
+    ebml2.element.Document.set_body(mut doc, id, move body)
+}
+
+fn write_optional(mut doc: ebml2.element.Document, parent: corec.node.NodeId, ebml_id: u32, value: Option<u64>, profile: u32) {
+    if value is .Some(number) {
+        if element_allowed(ebml_id, profile) {
+            let child = ensure_child(mut doc, parent, ebml_id, ebml2.context.KIND_UINT)
+            write_uint(mut doc, child, number)
+        }
+    }
+}
+
+/// Missing TimestampScale, or no Info element, is 1000000. A present 0 stays 0.
+pub fn segment_timestamp_scale(doc: ebml2.element.Document, info: Option<corec.node.NodeId>) -> u64 {
+    if info is .Some(id) {
+        if ebml2.master.find_child(doc, id, matroska2.schema.TIMESTAMP_SCALE_ID) is .Some(scale) {
+            return ebml2.element.Document.body(doc, scale).uint_value
+        }
+    }
+    DEFAULT_TIMESTAMP_SCALE
+}
+
+/// C returns `(uint16_t)-1` when CueTrackPositions or CueTrack is missing.
+pub fn cue_track_num(doc: ebml2.element.Document, cue: corec.node.NodeId) -> i64 {
+    if ebml2.master.find_child(doc, cue, matroska2.schema.CUE_TRACK_POSITIONS_ID) is .Some(pos) {
+        if ebml2.master.find_child(doc, pos, matroska2.schema.CUE_TRACK_ID) is .Some(track) {
+            return (ebml2.element.Document.body(doc, track).uint_value & 0xFFFFu64).to_i64()
+        }
+    }
+    65535
+}
+
+pub fn cue_timestamp(doc: ebml2.element.Document, cue: corec.node.NodeId, scale: u64) -> i64 {
+    if ebml2.master.find_child(doc, cue, matroska2.schema.CUE_TIME_ID) is .Some(time) {
+        return ebml2.element.Document.body(doc, time).uint_value.to_i64() * scale.to_i64()
+    }
+    matroska2.block.INVALID_TIMESTAMP
+}
+
+pub fn cue_pos_in_segment(doc: ebml2.element.Document, cue: corec.node.NodeId) -> i64 {
+    if ebml2.master.find_child(doc, cue, matroska2.schema.CUE_TRACK_POSITIONS_ID) is .Some(pos) {
+        if ebml2.master.find_child(doc, pos, matroska2.schema.CUE_CLUSTER_POSITION_ID) is .Some(cluster) {
+            return ebml2.element.Document.body(doc, cluster).uint_value.to_i64()
+        }
+    }
+    matroska2.block.INVALID_TIMESTAMP
+}
+
+/// Replace the CuePoint children. Optional CueRelativePosition and CueDuration
+/// are written only when the profile still allows them. CueBlockNumber has no
+/// profile mask. Cite: MATROSKA_CuePointUpdate plus those three optional ids.
+pub fn cue_point_update(mut doc: ebml2.element.Document, cue: corec.node.NodeId, fields: CueUpdate, profile: u32) -> i32 {
+    ebml2.element.clear_children(mut doc, cue)
+    let time = ensure_child(mut doc, cue, matroska2.schema.CUE_TIME_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, time, fields.time)
+    let positions = ensure_child(mut doc, cue, matroska2.schema.CUE_TRACK_POSITIONS_ID, ebml2.context.KIND_MASTER)
+    let track = ensure_child(mut doc, positions, matroska2.schema.CUE_TRACK_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, track, fields.track)
+    let cluster = ensure_child(mut doc, positions, matroska2.schema.CUE_CLUSTER_POSITION_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, cluster, fields.cluster_pos)
+    write_optional(mut doc, positions, matroska2.schema.CUE_RELATIVE_POSITION_ID, fields.relative_pos, profile)
+    write_optional(mut doc, positions, matroska2.schema.CUE_DURATION_ID, fields.duration, profile)
+    write_optional(mut doc, positions, matroska2.schema.CUE_BLOCK_NUMBER_ID, fields.block_number, profile)
+    corec.error.ERR_NONE
+}
+
+fn cmp_cue_point(doc: ebml2.element.Document, a: corec.node.NodeId, b: corec.node.NodeId, scale: u64) -> i32 {
+    let ta = cue_timestamp(doc, a, scale)
+    let tb = cue_timestamp(doc, b, scale)
+    if tb < ta {
+        return 1
+    }
+    if tb > ta {
+        return -1
+    }
+    let na = cue_track_num(doc, a)
+    let nb = cue_track_num(doc, b)
+    if nb < na {
+        return 1
+    }
+    if nb > na {
+        return -1
+    }
+    0
+}
+
+fn attached_name(doc: ebml2.element.Document, id: corec.node.NodeId) -> Option<str> {
+    if ebml2.master.find_child(doc, id, matroska2.schema.FILE_NAME_ID) is .Some(name) {
+        return .Some(ebml2.element.Document.body(doc, name).text.clone())
+    }
+    .None
+}
+
+fn cover_flags(name: str) -> (bool, bool, bool) {
+    if corec.text.tcsisame_ascii(name, "cover.jpg") || corec.text.tcsisame_ascii(name, "cover.png") {
+        return (true, false, false)
+    }
+    if corec.text.tcsisame_ascii(name, "cover_land.jpg") || corec.text.tcsisame_ascii(name, "cover_land.png") {
+        return (false, true, false)
+    }
+    if corec.text.tcsisame_ascii(name, "small_cover.jpg") || corec.text.tcsisame_ascii(name, "small_cover.png") {
+        return (true, false, true)
+    }
+    if corec.text.tcsisame_ascii(name, "small_cover_land.jpg") || corec.text.tcsisame_ascii(name, "small_cover_land.png") {
+        return (false, true, true)
+    }
+    (false, false, false)
+}
+
+/// Same branches as CmpAttachedFile, including the cover-versus-plain tie.
+fn cmp_attached(doc: ebml2.element.Document, a: corec.node.NodeId, b: corec.node.NodeId) -> i32 {
+    let name_a = attached_name(doc, a)
+    let name_b = attached_name(doc, b)
+    if name_b is .None {
+        return -1
+    }
+    if name_a is .None {
+        return 1
+    }
+    if name_a is .Some(text_a) {
+        if name_b is .Some(text_b) {
+            let flags_a = cover_flags(text_a)
+            let flags_b = cover_flags(text_b)
+            let cover_a = flags_a.0
+            let land_a = flags_a.1
+            let small_a = flags_a.2
+            let cover_b = flags_b.0
+            let land_b = flags_b.1
+            let small_b = flags_b.2
+            if !cover_a && !cover_b && !land_a && !land_b {
+                return corec.text.tcscmp(text_a, text_b)
+            }
+            if cover_a && !small_a {
+                return -1
+            }
+            if cover_b && !small_b {
+                return 1
+            }
+            if cover_a == cover_b || land_a == land_b {
+                let sa = if small_a { 1 } else { 0 }
+                let sb = if small_b { 1 } else { 0 }
+                return sa - sb
+            }
+            if cover_a || land_a {
+                if cover_b {
+                    return 1
+                }
+                return -1
+            }
+            if cover_a {
+                return -1
+            }
+            return 1
+        }
+    }
+    0
+}
+
+fn child_cmp(doc: ebml2.element.Document, a: corec.node.NodeId, b: corec.node.NodeId, scale: u64, attachments: bool) -> i32 {
+    let id_a = ebml2.element.Document.body(doc, a).ebml_id
+    let id_b = ebml2.element.Document.body(doc, b).ebml_id
+    if id_a != id_b {
+        return 0
+    }
+    if attachments {
+        return cmp_attached(doc, a, b)
+    }
+    cmp_cue_point(doc, a, b, scale)
+}
+
+fn copy_id(id: corec.node.NodeId) -> corec.node.NodeId {
+    corec.node.NodeId { index: id.index, generation: id.generation }
+}
+
+/// ArraySortEx insertion pass. For 17 items or fewer, InQSort does not run.
+fn insertion_sort(doc: ebml2.element.Document, move ids: Vec<corec.node.NodeId>, scale: u64, attachments: bool) -> Vec<corec.node.NodeId> {
+    let n = ids.len()
+    if n <= 1 {
+        return ids
+    }
+    let i: u64 = 1
+    while i < n {
+        let j = i - 1
+        if child_cmp(doc, copy_id(ids[i]), copy_id(ids[j]), scale, attachments) < 0 {
+            let tmp = copy_id(ids[i])
+            loop {
+                ids[j + 1] = copy_id(ids[j])
+                if j == 0 {
+                    ids[0] = copy_id(tmp)
+                    break
+                }
+                j = j - 1
+                if child_cmp(doc, copy_id(tmp), copy_id(ids[j]), scale, attachments) >= 0 {
+                    ids[j + 1] = copy_id(tmp)
+                    break
+                }
+            }
+        }
+        i = i + 1
+    }
+    ids
+}
+
+fn reorder(mut doc: ebml2.element.Document, parent: corec.node.NodeId, ids: Vec<corec.node.NodeId>) {
+    let n = ids.len()
+    let i: u64 = 0
+    while i < n {
+        let _ = corec.node.NodeTree.set_parent(mut doc.tree, copy_id(ids[i]), .None, .None)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let _ = corec.node.NodeTree.set_parent(mut doc.tree, copy_id(ids[i]), .Some(parent), .None)
+        i = i + 1
+    }
+}
+
+pub fn cues_sort(mut doc: ebml2.element.Document, cues: corec.node.NodeId, scale: u64) {
+    let ids = insertion_sort(doc, move corec.node.NodeTree.children(doc.tree, cues), scale, false)
+    reorder(mut doc, cues, ids)
+}
+
+pub fn attachment_sort(mut doc: ebml2.element.Document, attachments: corec.node.NodeId) {
+    let ids = insertion_sort(doc, move corec.node.NodeTree.children(doc.tree, attachments), DEFAULT_TIMESTAMP_SCALE, true)
+    reorder(mut doc, attachments, ids)
+}
+
+/// Last CuePoint whose scaled timestamp is <= `timestamp`. If the first cue
+/// is already later, C still returns that first child. INVALID_TIMESTAMP
+/// returns nothing. Cite: MATROSKA_CuesGetTimestampStart.
+pub fn cues_get_timestamp_start(doc: ebml2.element.Document, cues: corec.node.NodeId, timestamp: i64, scale: u64) -> Option<corec.node.NodeId> {
+    if timestamp == matroska2.block.INVALID_TIMESTAMP {
+        return .None
+    }
+    let first = ebml2.element.first_child(doc, cues)
+    let prev: Option<corec.node.NodeId> = .None
+    let cur = first
+    while cur is .Some(id) {
+        if cue_timestamp(doc, id, scale) > timestamp {
+            break
+        }
+        prev = .Some(copy_id(id))
+        cur = ebml2.element.next_sibling(doc, id)
+    }
+    if prev is .Some(found) {
+        return .Some(found)
+    }
+    first
+}
+
+fn render_bytes(mut doc: ebml2.element.Document, id: corec.node.NodeId) -> Vec<u8> fails { ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+    let stream = corec.stream.MemStream.new()
+    let _ = ebml2.render.render(mut doc, id, mut stream, false, false)?
+    corec.stream.MemStream.as_slice(stream)
+}
+
+fn push_hex_byte(mut out: str, b: u64) {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4) & 0xF
+    let lo = b & 0xF
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+fn hex_of(data: [u8]) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    while i < data.len() {
+        push_hex_byte(mut out, data[i].to_u64())
+        i = i + 1
+    }
+    out
+}
+
+fn range_hex(data: [u8], start: u64, end: u64) -> str {
+    let out = "".clone()
+    let i = start
+    while i < end && i < data.len() {
+        push_hex_byte(mut out, data[i].to_u64())
+        i = i + 1
+    }
+    out
+}
+
+fn hex_has(hex: str, needle: str) -> bool {
+    if needle.len() > hex.len() {
+        return false
+    }
+    let i: u64 = 0
+    let last = hex.len() - needle.len()
+    while i <= last {
+        if hex[i..i + needle.len()] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn simple_cue(time: u64, track: u64, cluster_pos: u64) -> CueUpdate {
+    CueUpdate {
+        time: time,
+        track: track,
+        cluster_pos: cluster_pos,
+        block_number: .None,
+        relative_pos: .None,
+        duration: .None,
+    }
+}
+
+fn add_cue(mut doc: ebml2.element.Document, cues: corec.node.NodeId, fields: CueUpdate, profile: u32) -> corec.node.NodeId {
+    let cue = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_POINT_ID, ebml2.context.KIND_MASTER)
+    let _ = ebml2.element.append_child(mut doc, cues, cue)
+    let _ = cue_point_update(mut doc, cue, fields, profile)
+    cue
+}
+
+fn cue_times(doc: ebml2.element.Document, cues: corec.node.NodeId) -> str {
+    let out = "".clone()
+    let cur = ebml2.element.first_child(doc, cues)
+    while cur is .Some(id) {
+        let time = ebml2.element.Document.body(doc, ebml2.master.find_child(doc, id, matroska2.schema.CUE_TIME_ID)?? id).uint_value
+        out.push("${time}:${cue_track_num(doc, id)},")
+        cur = ebml2.element.next_sibling(doc, id)
+    }
+    out
+}
+
+test "missing cue fields use the C sentinels and scale defaults to 1000000" {
+    let doc = ebml2.element.Document.new()
+    let cue = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_POINT_ID, ebml2.context.KIND_MASTER)
+    assert cue_track_num(doc, cue) == 65535
+    assert cue_timestamp(doc, cue, DEFAULT_TIMESTAMP_SCALE) == matroska2.block.INVALID_TIMESTAMP
+    assert cue_pos_in_segment(doc, cue) == matroska2.block.INVALID_TIMESTAMP
+    assert segment_timestamp_scale(doc, .None) == DEFAULT_TIMESTAMP_SCALE
+    let info = ebml2.element.Document.create(mut doc, matroska2.schema.INFO_ID, ebml2.context.KIND_MASTER)
+    assert segment_timestamp_scale(doc, .Some(info)) == DEFAULT_TIMESTAMP_SCALE
+    let scale = ensure_child(mut doc, info, matroska2.schema.TIMESTAMP_SCALE_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, scale, 1000)
+    assert segment_timestamp_scale(doc, .Some(info)) == 1000
+    let _ = cue_point_update(mut doc, cue, simple_cue(10, 65537, 944), matroska2.schema.PROFILE_MATROSKA_V2)
+    assert cue_track_num(doc, cue) == 1
+    assert cue_timestamp(doc, cue, 1000) == 10000
+    assert cue_pos_in_segment(doc, cue) == 944
+}
+
+test "v2 omits relative position and duration and v4 writes them" {
+    let doc = ebml2.element.Document.new()
+    let cues = ebml2.element.Document.create(mut doc, matroska2.schema.CUES_ID, ebml2.context.KIND_MASTER)
+    let fields = CueUpdate {
+        time: 5,
+        track: 2,
+        cluster_pos: 8,
+        block_number: .Some(2),
+        relative_pos: .Some(9),
+        duration: .Some(4),
+    }
+    let _ = add_cue(mut doc, cues, fields, matroska2.schema.PROFILE_MATROSKA_V2)
+    let v2 = hex_of(render_bytes(mut doc, cues)?)
+    assert hex_has(v2, "53788102")
+    assert hex_has(v2, "f08109") == false
+    assert hex_has(v2, "b28104") == false
+    ebml2.element.clear_children(mut doc, cues)
+    let _ = add_cue(mut doc, cues, fields, matroska2.schema.PROFILE_MATROSKA_V4)
+    let v4 = hex_of(render_bytes(mut doc, cues)?)
+    assert hex_has(v4, "53788102")
+    assert hex_has(v4, "f08109")
+    assert hex_has(v4, "b28104")
+}
+
+test "cues sort by scaled time then track and the start cue is the last one at or before the target" {
+    let doc = ebml2.element.Document.new()
+    let cues = ebml2.element.Document.create(mut doc, matroska2.schema.CUES_ID, ebml2.context.KIND_MASTER)
+    let profile = matroska2.schema.PROFILE_MATROSKA_V4
+    let _ = add_cue(mut doc, cues, simple_cue(10, 2, 1), profile)
+    let _ = add_cue(mut doc, cues, simple_cue(0, 1, 2), profile)
+    let _ = add_cue(mut doc, cues, simple_cue(10, 1, 3), profile)
+    let _ = add_cue(mut doc, cues, simple_cue(5, 1, 4), profile)
+    cues_sort(mut doc, cues, 1000)
+    assert cue_times(doc, cues) == "0:1,5:1,10:1,10:2,"
+    assert cues_get_timestamp_start(doc, cues, matroska2.block.INVALID_TIMESTAMP, 1000) is .None
+    let at_start = cues_get_timestamp_start(doc, cues, -1, 1000)
+    assert cue_timestamp(doc, at_start?? return, 1000) == 0
+    let mid = cues_get_timestamp_start(doc, cues, 5000, 1000)
+    assert cue_timestamp(doc, mid?? return, 1000) == 5000
+    let between = cues_get_timestamp_start(doc, cues, 5001, 1000)
+    assert cue_timestamp(doc, between?? return, 1000) == 5000
+    let last = cues_get_timestamp_start(doc, cues, 999999, 1000)
+    assert cue_timestamp(doc, last?? return, 1000) == 10000
+    let empty = ebml2.element.Document.create(mut doc, matroska2.schema.CUES_ID, ebml2.context.KIND_MASTER)
+    assert cues_get_timestamp_start(doc, empty, 0, 1000) is .None
+}
+
+fn add_file(mut doc: ebml2.element.Document, parent: corec.node.NodeId, name: Option<str>) {
+    let file = ebml2.element.Document.create(mut doc, matroska2.schema.ATTACHED_FILE_ID, ebml2.context.KIND_MASTER)
+    let _ = ebml2.element.append_child(mut doc, parent, file)
+    if name is .Some(text) {
+        let child = ensure_child(mut doc, file, matroska2.schema.FILE_NAME_ID, ebml2.context.KIND_STRING)
+        ebml2.scalar.set_text(mut doc, child, text)
+    }
+}
+
+fn file_names(doc: ebml2.element.Document, parent: corec.node.NodeId) -> str {
+    let out = "".clone()
+    let cur = ebml2.element.first_child(doc, parent)
+    while cur is .Some(id) {
+        if attached_name(doc, id) is .Some(name) {
+            out.push(name)
+        } else {
+            out.push("-")
+        }
+        out.push(",")
+        cur = ebml2.element.next_sibling(doc, id)
+    }
+    out
+}
+
+test "attachment sort follows CmpAttachedFile cover order" {
+    let doc = ebml2.element.Document.new()
+    let attachments = ebml2.element.Document.create(mut doc, matroska2.schema.ATTACHMENTS_ID, ebml2.context.KIND_MASTER)
+    add_file(mut doc, attachments, .Some("zzz.txt"))
+    add_file(mut doc, attachments, .Some("cover.jpg"))
+    add_file(mut doc, attachments, .Some("aaa.txt"))
+    add_file(mut doc, attachments, .Some("small_cover.png"))
+    add_file(mut doc, attachments, .Some("cover_land.jpg"))
+    add_file(mut doc, attachments, .Some("small_cover_land.png"))
+    add_file(mut doc, attachments, .Some("readme.txt"))
+    add_file(mut doc, attachments, .Some("Cover.PNG"))
+    add_file(mut doc, attachments, .None)
+    attachment_sort(mut doc, attachments)
+    assert file_names(doc, attachments) == "Cover.PNG,cover.jpg,aaa.txt,zzz.txt,small_cover.png,cover_land.jpg,readme.txt,small_cover_land.png,-,"
+}
+
+test "mkclean optimize cues bytes match the corpus" provide { std.sys.Host } {
+    let doc = ebml2.element.Document.new()
+    let cues = ebml2.element.Document.create(mut doc, matroska2.schema.CUES_ID, ebml2.context.KIND_MASTER)
+    let profile = matroska2.schema.PROFILE_MATROSKA_V2
+    let times: Vec<u64> = [0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000]
+    let positions: Vec<u64> = [944, 14299, 27873, 41439, 55045, 68402, 82171, 95927, 109479, 122934]
+    let i: u64 = 0
+    while i < times.len() {
+        let _ = add_cue(mut doc, cues, simple_cue(times[i], 1, positions[i]), profile)
+        i = i + 1
+    }
+    let _ = ebml2.master.use_checksum(mut doc, cues, true)
+    let rendered = render_bytes(mut doc, cues)?
+    let path = matroska2.repo_path("../blood-mkclean/test-corpus/test-mkclean-0.9-optimize.mkv")?
+    let file = std.sys.Fs.read(path)?
+    assert hex_of(rendered) == range_hex(file, 815, 981)
+}
