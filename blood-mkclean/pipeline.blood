@@ -15,6 +15,13 @@ pub struct Phase1Flags {
     unoptimize: bool,
     /// Cite: mkclean.c CompressionAlgo. -1 none, 0 zlib.
     comp_algo: i64,
+    /// Cite: mkclean.c --doctype. 0 keeps the source profile. 1..7 follow C.
+    doctype: i32,
+    /// Cite: mkclean.c TimestampScale. 0 keeps the source scale, raised to 100000.
+    timestamp_scale: i64,
+    /// Cite: mkclean.c --alt-3d. The track number is `alt_track`.
+    alt_3d: bool,
+    alt_track: i64,
 }
 
 pub struct RemuxOutput {
@@ -130,6 +137,34 @@ fn profile_c_name(profile: u32) -> str {
     else if profile == matroska2.schema.PROFILE_MATROSKA_V4 { "matroska v4" }
     else if profile == matroska2.schema.PROFILE_MATROSKA_V5 { "matroska v5" }
     else { "unknown" }
+}
+
+/// Cite: mkclean.c --doctype. 1 v1, 2 v2, 3 v3, 4 webm, 5 DivX, 6 v4, 7 v5.
+fn profile_from_doctype(code: i32) -> u32 {
+    if code == 1 { matroska2.schema.PROFILE_MATROSKA_V1 }
+    else if code == 2 { matroska2.schema.PROFILE_MATROSKA_V2 }
+    else if code == 3 { matroska2.schema.PROFILE_MATROSKA_V3 }
+    else if code == 4 { matroska2.schema.PROFILE_WEBM }
+    else if code == 5 { matroska2.schema.PROFILE_DIVX }
+    else if code == 6 { matroska2.schema.PROFILE_MATROSKA_V4 }
+    else if code == 7 { matroska2.schema.PROFILE_MATROSKA_V5 }
+    else { 0 }
+}
+
+/// Cite: mkclean.c GetProfileId. The suggested `--doctype` value in error text.
+fn profile_doctype_id(profile: u32) -> i32 {
+    if profile == matroska2.schema.PROFILE_MATROSKA_V1 { 1 }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V2 { 2 }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V3 { 3 }
+    else if profile == matroska2.schema.PROFILE_WEBM { 4 }
+    else if profile == matroska2.schema.PROFILE_DIVX { 5 }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V4 { 6 }
+    else if profile == matroska2.schema.PROFILE_MATROSKA_V5 { 7 }
+    else { 0 }
+}
+
+fn profile_allows_alt3d(profile: u32) -> bool {
+    profile == matroska2.schema.PROFILE_MATROSKA_V3 || profile == matroska2.schema.PROFILE_MATROSKA_V4 || profile == matroska2.schema.PROFILE_MATROSKA_V5
 }
 
 fn fill_one_default(mut doc: ebml2.element.Document, child: corec.node.NodeId) {
@@ -729,7 +764,9 @@ pub fn writing_app(muxing: str, writing: str, flags: Phase1Flags) -> str {
         return "mkclean regression"
     }
     let out = "mkclean 0.10.0".clone()
-    let marked = flags.remux_flag || flags.optimize || flags.live || flags.unoptimize
+    // Cite: mkclean.c writing-app flags. --alt-3d appends "3" and, outside
+    // regression mode, turns remux on before the clusters are rebuilt.
+    let marked = flags.remux_flag || flags.optimize || flags.live || flags.unoptimize || flags.alt_3d
     if marked {
         out.push(" ")
     }
@@ -744,6 +781,9 @@ pub fn writing_app(muxing: str, writing: str, flags: Phase1Flags) -> str {
     }
     if flags.unoptimize {
         out.push("u")
+    }
+    if flags.alt_3d {
+        out.push("3")
     }
     if s.len() > 0 {
         out.push(" from ")
@@ -794,7 +834,214 @@ fn reorder_track(mut doc: ebml2.element.Document, track: corec.node.NodeId) {
     }
 }
 
-fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, has_attachments: bool, quiet: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+const DISPLAY_UNIT_PIXELS: u64 = 0
+const DISPLAY_UNIT_DAR: u64 = 3
+const OLD_STEREO_MONO: u64 = 0
+const OLD_STEREO_RIGHT: u64 = 1
+const OLD_STEREO_LEFT: u64 = 2
+const OLD_STEREO_BOTH: u64 = 3
+const STEREO_MONO: u64 = 0
+const STEREO_LEFT_RIGHT: u64 = 1
+const STEREO_BOTH_EYES_BLOCK_LR: u64 = 13
+
+fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    if x == 0 { 1 } else { x }
+}
+
+fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xFFFFFFFFu64
+    let a1 = a >> 32
+    let b0 = b & 0xFFFFFFFFu64
+    let b1 = b >> 32
+    let p0 = a0 * b0
+    let p1 = a0 * b1
+    let p2 = a1 * b0
+    let p3 = a1 * b1
+    let mid = (p0 >> 32) + (p1 & 0xFFFFFFFFu64) + (p2 & 0xFFFFFFFFu64)
+    let lo = (p0 & 0xFFFFFFFFu64) | ((mid & 0xFFFFFFFFu64) << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    (hi, lo)
+}
+
+fn div_u128(hi: u64, lo: u64, den: u64) -> (u64, u64, u64) {
+    let qh = 0u64
+    let ql = 0u64
+    let rem = 0u64
+    let i = 0u64
+    while i < 128 {
+        let top = if i < 64 { (hi >> (63 - i)) & 1 } else { (lo >> (127 - i)) & 1 }
+        let qbit = 0u64
+        if rem > 0x7FFFFFFFFFFFFFFFu64 {
+            rem = ((rem << 1) | top) - den
+            qbit = 1
+        } else {
+            rem = (rem << 1) | top
+            if rem >= den {
+                rem = rem - den
+                qbit = 1
+            }
+        }
+        let carry = ql >> 63
+        ql = (ql << 1) | qbit
+        qh = (qh << 1) | carry
+        i = i + 1
+    }
+    (qh, ql, rem)
+}
+
+fn add_u128(hi: u64, lo: u64, one: u64) -> (u64, u64) {
+    let sum = lo + one
+    let carry = if sum < lo { 1u64 } else { 0u64 }
+    (hi + carry, sum)
+}
+
+/// Cite: EBML_FloatSetValue of `(duration * old_scale) / new_scale`.
+fn scale_float_bits(bits: u64, width: u8, numer: u64, denom: u64) -> u64 {
+    if numer == 0 || denom == 0 || width != 8 {
+        return bits
+    }
+    let g = gcd_u64(numer, denom)
+    let num = numer / g
+    let den = denom / g
+    if num == den {
+        return bits
+    }
+    let sign = bits >> 63
+    let exp = (bits >> 52) & 0x7FFu64
+    let frac = bits & 0xFFFFFFFFFFFFFu64
+    if exp == 0x7FF {
+        return bits
+    }
+    if exp == 0 && frac == 0 {
+        return bits
+    }
+    let sig = if exp == 0 { frac } else { frac | (1u64 << 52) }
+    let exp_un = if exp == 0 { 1 - 1023 } else { exp.to_i64() - 1023 }
+    let wide = mul_u64_wide(sig, num)
+    let divided = div_u128(wide.0, wide.1, den)
+    let mut_q = divided.1
+    let rem = divided.2
+    let half = den >> 1
+    let round_up = if den % 2 == 0 {
+        rem > half || (rem == half && (mut_q & 1) == 1)
+    } else {
+        rem > half
+    }
+    if round_up {
+        let bumped = add_u128(divided.0, mut_q, 1)
+        mut_q = bumped.1
+    }
+    let e = exp_un
+    let sticky = 0u64
+    while mut_q >= (1u64 << 53) {
+        sticky = sticky | (mut_q & 1)
+        mut_q = mut_q >> 1
+        e = e + 1
+    }
+    if sticky != 0 && (mut_q & 1) == 1 {
+        mut_q = mut_q + 1
+        if mut_q >= (1u64 << 53) {
+            mut_q = mut_q >> 1
+            e = e + 1
+        }
+    }
+    while mut_q > 0 && mut_q < (1u64 << 52) {
+        mut_q = mut_q << 1
+        e = e - 1
+    }
+    if mut_q == 0 || e < -1074 {
+        return sign << 63
+    }
+    let biased = e + 1023
+    if biased >= 2047 {
+        return (sign << 63) | (0x7FFu64 << 52)
+    }
+    if biased <= 0 {
+        return sign << 63
+    }
+    let out_frac = mut_q & 0xFFFFFFFFFFFFFu64
+    (sign << 63) | (biased.to_u64() << 52) | out_frac
+}
+
+fn set_existing_float(mut doc: ebml2.element.Document, id: corec.node.NodeId, bits: u64, width: u8) fails { ebml2.scalar.ScalarError } {
+    let raw = ebml2.scalar.encode_float_bits(bits, width)?
+    let kept = ebml2.element.Document.body(doc, id)
+    kept.float_bits = bits
+    kept.float_width = width
+    kept.data_size = raw.len().to_i64()
+    kept.bytes = raw
+    kept.kind = ebml2.context.KIND_FLOAT
+    kept.value_is_set = true
+    kept.need_size_update = false
+    kept.is_default = float_is_default(kept.ebml_id, bits, width)
+    ebml2.element.Document.set_body(mut doc, id, move kept)
+}
+
+fn rescale_duration(mut doc: ebml2.element.Document, info: corec.node.NodeId, old_scale: u64, new_scale: u64) fails { ebml2.scalar.ScalarError } {
+    if old_scale == 0 || new_scale == 0 || old_scale == new_scale {
+        return
+    }
+    if find_id(doc, info, matroska2.schema.DURATION_ID) is .Some(duration) {
+        let body = ebml2.element.Document.body(doc, duration)
+        if body.float_width == 8 {
+            let next = scale_float_bits(body.float_bits, 8, old_scale, new_scale)
+            set_existing_float(mut doc, duration, next, 8)?
+        }
+    }
+}
+
+fn crop_sum(doc: ebml2.element.Document, video: corec.node.NodeId, eid: u32) -> u64 {
+    child_uint(doc, video, eid)?? 0
+}
+
+/// Cite: mkclean.c CleanCropValues. Missing crop elements count as zero and are not created.
+fn clean_crop(mut doc: ebml2.element.Document, video: corec.node.NodeId, width: u64, height: u64) {
+    let top = crop_sum(doc, video, matroska2.schema.PIXEL_CROP_TOP_ID)
+    let bottom = crop_sum(doc, video, matroska2.schema.PIXEL_CROP_BOTTOM_ID)
+    let left = crop_sum(doc, video, matroska2.schema.PIXEL_CROP_LEFT_ID)
+    let right = crop_sum(doc, video, matroska2.schema.PIXEL_CROP_RIGHT_ID)
+    let drop_all = top + bottom >= height || left + right >= width
+    if drop_all || left == 0 {
+        delete_children_id(mut doc, video, matroska2.schema.PIXEL_CROP_LEFT_ID)
+    }
+    if drop_all || right == 0 {
+        delete_children_id(mut doc, video, matroska2.schema.PIXEL_CROP_RIGHT_ID)
+    }
+    if drop_all || top == 0 {
+        delete_children_id(mut doc, video, matroska2.schema.PIXEL_CROP_TOP_ID)
+    }
+    if drop_all || bottom == 0 {
+        delete_children_id(mut doc, video, matroska2.schema.PIXEL_CROP_BOTTOM_ID)
+    }
+}
+
+fn attachment_has_uid(doc: ebml2.element.Document, attachments: corec.node.NodeId, uid: u64) -> bool {
+    for file in kids(doc, attachments) {
+        if ebml2.element.Document.body(doc, file).ebml_id != matroska2.schema.ATTACHED_FILE_ID {
+            continue
+        }
+        if (child_uint(doc, file, matroska2.schema.FILE_UID_ID)?? 0) == uid && find_id(doc, file, matroska2.schema.FILE_UID_ID) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+struct CleanOne {
+    kept: bool,
+    profile: u32,
+    alt_on: bool,
+}
+
+fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, attachments: Option<corec.node.NodeId>, quiet: bool, mut profile: u32, src_profile: u32, alt_on: bool, alt_track: i64) -> CleanOne needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let dropped = CleanOne { kept: false, profile: profile, alt_on: alt_on }
     if find_id(doc, track, matroska2.schema.TRACK_NUMBER_ID) is .None {
         if !quiet {
             let msg = "The track at ".clone()
@@ -803,10 +1050,11 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, ha
             write_err(msg)?
         }
         delete_node(mut doc, track)
-        return false
+        return dropped
     }
     let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
-    if find_id(doc, track, matroska2.schema.CODEC_ID_ID) is .None {
+    let number_i = number.to_i64()
+    if find_id(doc, track, matroska2.schema.CODEC_ID_ID) is .None && find_id(doc, track, matroska2.schema.TRACK_OPERATION_ID) is .None {
         if !quiet {
             let msg = "The track ".clone()
             msg.push(u64_dec(number))
@@ -816,7 +1064,7 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, ha
             write_err(msg)?
         }
         delete_node(mut doc, track)
-        return false
+        return dropped
     }
     if find_id(doc, track, matroska2.schema.TRACK_TYPE_ID) is .None {
         if !quiet {
@@ -828,36 +1076,189 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, ha
             write_err(msg)?
         }
         delete_node(mut doc, track)
-        return false
+        return dropped
+    }
+    let track_type = child_uint(doc, track, matroska2.schema.TRACK_TYPE_ID)?? 0
+    let alt_here = alt_on
+    if alt_here && number_i == alt_track && track_type != 1 {
+        alt_here = false
     }
     if find_id(doc, track, matroska2.schema.VIDEO_ID) is .Some(video) {
         let width = child_uint(doc, video, matroska2.schema.PIXEL_WIDTH_ID)?? 0
         let height = child_uint(doc, video, matroska2.schema.PIXEL_HEIGHT_ID)?? 0
         if width == 0 || height == 0 {
-            if !quiet {
+            let msg = "The track ".clone()
+            msg.push(u64_dec(number))
+            msg.push(" at ")
+            msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
+            msg.push(" has invalid pixel dimensions ")
+            msg.push(u64_dec(width))
+            msg.push("x")
+            msg.push(u64_dec(height))
+            msg.push("!\r\n")
+            write_err(msg)?
+            delete_node(mut doc, track)
+            return dropped
+        }
+        let unit = child_uint(doc, video, matroska2.schema.DISPLAY_UNIT_ID)?? DISPLAY_UNIT_PIXELS
+        let have_unit = find_id(doc, video, matroska2.schema.DISPLAY_UNIT_ID) is .Some(_)
+        if have_unit && unit == DISPLAY_UNIT_DAR {
+            let dw_same = if find_id(doc, video, matroska2.schema.DISPLAY_WIDTH_ID) is .Some(dw) { read_uint(doc, dw) == width } else { true }
+            let dh_same = if find_id(doc, video, matroska2.schema.DISPLAY_HEIGHT_ID) is .Some(dh) { read_uint(doc, dh) == height } else { true }
+            if dw_same && dh_same {
+                if find_id(doc, video, matroska2.schema.DISPLAY_UNIT_ID) is .Some(unit_id) {
+                    set_existing_uint(mut doc, unit_id, DISPLAY_UNIT_PIXELS)
+                }
+            } else {
+                clean_crop(mut doc, video, 0, 0)
+            }
+        }
+        let unit_now = child_uint(doc, video, matroska2.schema.DISPLAY_UNIT_ID)?? DISPLAY_UNIT_PIXELS
+        let pixel_unit = !have_unit || unit_now == DISPLAY_UNIT_PIXELS
+        if pixel_unit {
+            let dw_id = find_id(doc, video, matroska2.schema.DISPLAY_WIDTH_ID)
+            let dh_id = find_id(doc, video, matroska2.schema.DISPLAY_HEIGHT_ID)
+            if dw_id is .None {
+                if dh_id is .Some(dh) && read_uint(doc, dh) == height {
+                    delete_node(mut doc, dh)
+                } else if dh_id is .Some(_) {
+                    let _id = make_uint(mut doc, video, matroska2.schema.DISPLAY_WIDTH_ID, width)
+                }
+            } else if dw_id is .Some(dw) && read_uint(doc, dw) == 0 {
                 let msg = "The track ".clone()
                 msg.push(u64_dec(number))
                 msg.push(" at ")
                 msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
-                msg.push(" has invalid pixel dimensions ")
-                msg.push(u64_dec(width))
-                msg.push("x")
-                msg.push(u64_dec(height))
-                msg.push("!\r\n")
+                msg.push(" has invalid display width 0!\r\n")
                 write_err(msg)?
+                delete_node(mut doc, track)
+                return dropped
+            } else if dh_id is .None {
+                if dw_id is .Some(dw) && read_uint(doc, dw) == width {
+                    delete_node(mut doc, dw)
+                } else if dw_id is .Some(_) {
+                    let _id = make_uint(mut doc, video, matroska2.schema.DISPLAY_HEIGHT_ID, height)
+                }
+            } else if dh_id is .Some(dh) && read_uint(doc, dh) == 0 {
+                if !quiet {
+                    let msg = "The track ".clone()
+                    msg.push(u64_dec(number))
+                    msg.push(" at ")
+                    msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
+                    msg.push(" has invalid display height 0, deleting track!\r\n")
+                    write_err(msg)?
+                }
+                delete_node(mut doc, track)
+                return dropped
             }
+            if find_id(doc, video, matroska2.schema.DISPLAY_WIDTH_ID) is .Some(dw) && find_id(doc, video, matroska2.schema.DISPLAY_HEIGHT_ID) is .Some(dh) {
+                let dwv = read_uint(doc, dw)
+                let dhv = read_uint(doc, dh)
+                if dhv < height && dwv < width {
+                    let serious = if gcd_u64(dwv, dhv) == 1 { 1i64 } else { 0i64 }
+                    let serious = if 8 * dwv <= width && 8 * dhv <= height { serious + 1 } else { serious }
+                    let serious = if 2 * dwv >= width && 2 * dhv >= height { serious - 1 } else { serious }
+                    if serious > 0 {
+                        if dwv > dhv {
+                            let scaled = if dhv == 0 { dwv } else { (height * dwv) / dhv }
+                            set_existing_uint(mut doc, dw, scaled)
+                            set_existing_uint(mut doc, dh, height)
+                        } else {
+                            let scaled = if dwv == 0 { dhv } else { (width * dhv) / dwv }
+                            set_existing_uint(mut doc, dh, scaled)
+                            set_existing_uint(mut doc, dw, width)
+                        }
+                        let new_w = read_uint(doc, dw)
+                        let new_h = read_uint(doc, dh)
+                        if new_w * dhv != new_h * dwv {
+                            if find_id(doc, video, matroska2.schema.DISPLAY_UNIT_ID) is .Some(unit_id) {
+                                set_existing_uint(mut doc, unit_id, DISPLAY_UNIT_DAR)
+                            } else {
+                                let _id = make_uint(mut doc, video, matroska2.schema.DISPLAY_UNIT_ID, DISPLAY_UNIT_DAR)
+                            }
+                            set_existing_uint(mut doc, dw, dwv)
+                            set_existing_uint(mut doc, dh, dhv)
+                        }
+                    }
+                }
+                if find_id(doc, video, matroska2.schema.DISPLAY_HEIGHT_ID) is .Some(dh2) && read_uint(doc, dh2) == height {
+                    delete_node(mut doc, dh2)
+                }
+                if find_id(doc, video, matroska2.schema.DISPLAY_WIDTH_ID) is .Some(dw2) && read_uint(doc, dw2) == width {
+                    delete_node(mut doc, dw2)
+                }
+            }
+        }
+        let display_w = child_uint(doc, video, matroska2.schema.DISPLAY_WIDTH_ID)?? width
+        let display_h = child_uint(doc, video, matroska2.schema.DISPLAY_HEIGHT_ID)?? height
+        let unit_final = child_uint(doc, video, matroska2.schema.DISPLAY_UNIT_ID)?? DISPLAY_UNIT_PIXELS
+        if unit_final != DISPLAY_UNIT_DAR {
+            clean_crop(mut doc, video, display_w, display_h)
+        }
+        if src_profile == matroska2.schema.PROFILE_MATROSKA_V1 || src_profile == matroska2.schema.PROFILE_MATROSKA_V2 || src_profile == matroska2.schema.PROFILE_DIVX {
+            let stereo = find_id(doc, video, matroska2.schema.STEREO_MODE_ID)
+            let old_stereo = find_id(doc, video, matroska2.schema.OLD_STEREO_MODE_ID)
+            let mode_id = if stereo is .Some(id) { Option<corec.node.NodeId>.Some(id) } else { old_stereo }
+            if mode_id is .Some(mode) {
+                let value = read_uint(doc, mode)
+                if value != OLD_STEREO_MONO && value <= 3 {
+                    profile = matroska2.schema.PROFILE_MATROSKA_V3
+                    if !quiet {
+                        let msg = "The track ".clone()
+                        msg.push(u64_dec(number))
+                        msg.push(" at ")
+                        msg.push(i64_dec(ebml2.element.Document.body(doc, track).element_position))
+                        msg.push(" is using an old StereoMode value, converting to profile '")
+                        msg.push(profile_c_name(profile))
+                        msg.push("'\r\n")
+                        write_err(msg)?
+                    }
+                    if ebml2.element.Document.body(doc, mode).ebml_id == matroska2.schema.OLD_STEREO_MODE_ID {
+                        let body = ebml2.element.Document.body(doc, mode)
+                        body.ebml_id = matroska2.schema.STEREO_MODE_ID
+                        ebml2.element.Document.set_body(mut doc, mode, move body)
+                    }
+                    if value == OLD_STEREO_BOTH {
+                        if !quiet {
+                            write_err("  turning 'Both Eyes' into 'side by side (left first)\r\n")?
+                        }
+                        set_existing_uint(mut doc, mode, STEREO_LEFT_RIGHT)
+                    } else {
+                        set_existing_uint(mut doc, mode, STEREO_MONO)
+                        if !quiet {
+                            let which = if value == OLD_STEREO_LEFT { "left" } else { "right" }
+                            let msg = "  turning ".clone()
+                            msg.push(which)
+                            msg.push(" eye to mono\r\n")
+                            write_err(msg)?
+                        }
+                    }
+                }
+            }
+        }
+        if alt_here && number_i == alt_track {
+            if find_id(doc, video, matroska2.schema.STEREO_MODE_ID) is .Some(mode) {
+                set_existing_uint(mut doc, mode, STEREO_BOTH_EYES_BLOCK_LR)
+            } else {
+                let _id = make_uint(mut doc, video, matroska2.schema.STEREO_MODE_ID, STEREO_BOTH_EYES_BLOCK_LR)
+            }
+        }
+    }
+    if profile == matroska2.schema.PROFILE_WEBM {
+        let codec = child_text(doc, track, matroska2.schema.CODEC_ID_ID)
+        let video_ok = track_type == 1 && (codec == "V_VP8" || codec == "V_VP9")
+        let audio_ok = track_type == 2 && (codec == "A_VORBIS" || codec == "A_OPUS")
+        if !video_ok && !audio_ok {
+            let msg = "Wrong codec '".clone()
+            msg.push(codec)
+            msg.push("' for profile '")
+            msg.push(profile_c_name(profile))
+            msg.push("' removing track ")
+            msg.push(u64_dec(number))
+            msg.push("\r\n")
+            write_err(msg)?
             delete_node(mut doc, track)
-            return false
-        }
-        if find_id(doc, video, matroska2.schema.DISPLAY_WIDTH_ID) is .Some(dw) {
-            if read_uint(doc, dw) == width {
-                delete_node(mut doc, dw)
-            }
-        }
-        if find_id(doc, video, matroska2.schema.DISPLAY_HEIGHT_ID) is .Some(dh) {
-            if read_uint(doc, dh) == height {
-                delete_node(mut doc, dh)
-            }
+            return CleanOne { kept: false, profile: profile, alt_on: alt_here }
         }
     }
     if find_id(doc, track, matroska2.schema.AUDIO_ID) is .Some(audio) {
@@ -869,20 +1270,38 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, ha
             }
         }
     }
-    if !has_attachments {
-        delete_children_id(mut doc, track, matroska2.schema.ATTACHMENT_LINK_ID)
+    let links = kids(doc, track)
+    for link in links {
+        if ebml2.element.Document.body(doc, link).ebml_id != matroska2.schema.ATTACHMENT_LINK_ID {
+            continue
+        }
+        let uid = read_uint(doc, link)
+        let keep = if attachments is .Some(files) { attachment_has_uid(doc, files, uid) } else { false }
+        if !keep {
+            delete_node(mut doc, link)
+        }
     }
     reorder_track(mut doc, track)
-    true
+    CleanOne { kept: true, profile: profile, alt_on: alt_here }
 }
 
-fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, has_attachments: bool, quiet: bool) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+struct CleanTracks {
+    code: i32,
+    profile: u32,
+    alt_on: bool,
+}
+
+fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, attachments: Option<corec.node.NodeId>, quiet: bool, profile: u32, src_profile: u32, alt_on: bool, alt_track: i64) -> CleanTracks needs { std.sys.Stdio } fails { std.sys.IoError } {
     let list = kids(doc, tracks)
+    let next_profile = profile
+    let next_alt = alt_on
     for track in list {
         if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
             continue
         }
-        let _kept = clean_one_track(mut doc, track, has_attachments, quiet)?
+        let cleaned = clean_one_track(mut doc, track, attachments, quiet, mut next_profile, src_profile, next_alt, alt_track)?
+        next_profile = cleaned.profile
+        next_alt = cleaned.alt_on
     }
     let left = false
     for track in kids(doc, tracks) {
@@ -891,9 +1310,9 @@ fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, has_
         }
     }
     if !left {
-        return -19
+        return CleanTracks { code: -19, profile: next_profile, alt_on: false }
     }
-    0
+    CleanTracks { code: 0, profile: next_profile, alt_on: next_alt }
 }
 
 fn track_type_of(doc: ebml2.element.Document, tracks: corec.node.NodeId, number: u64) -> u64 {
@@ -1380,9 +1799,6 @@ fn apply_track_compression(mut doc: ebml2.element.Document, clusters: Vec<corec.
     }
     let headers: Vec<CommonHeader> = []
     if flags.optimize && !flags.unoptimize {
-        if !flags.quiet {
-            write_err("Optimizing...\r\n")?
-        }
         for track in kids(doc, tracks) {
             if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
                 continue
@@ -1555,7 +1971,7 @@ fn block_track(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bo
     parsed.track_number
 }
 
-fn generate_cues(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, seg_scale: i64, total_size: i64, phase: i32, phases: i32, quiet: bool) -> Vec<CueRef> needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn generate_cues(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, stored_scale: i64, write_scale: i64, total_size: i64, phase: i32, phases: i32, quiet: bool) -> Vec<CueRef> needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out: Vec<CueRef> = []
     let main = main_track_number(doc, tracks)
     if main is .None {
@@ -1592,17 +2008,19 @@ fn generate_cues(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
                 continue
             }
             let local = block_local_ts(doc, block_id, is_simple)
-            let block_ns = (raw.to_i64() + local) * seg_scale
+            // Cluster and block integers stay in `stored_scale`. CueTime is written
+            // in the destination TimestampScale. Cite: Scale64(BlockTimestamp, 1, write).
+            let block_ns = (raw.to_i64() + local) * stored_scale
             if prev != INVALID_TS && block_ns - prev < CUE_GAP_NS {
                 break
             }
             let point = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_POINT_ID, ebml2.context.KIND_MASTER)
             add_child(mut doc, cues, point)
-            let cue_time = raw.to_i64() + local
-            if cue_time < 0 {
+            let cue_units = matroska2.block.scale64(block_ns, 1, write_scale)
+            if cue_units < 0 {
                 let _t = make_uint(mut doc, point, matroska2.schema.CUE_TIME_ID, 0)
             } else {
-                let _t = make_uint(mut doc, point, matroska2.schema.CUE_TIME_ID, cue_time.to_u64())
+                let _t = make_uint(mut doc, point, matroska2.schema.CUE_TIME_ID, cue_units.to_u64())
             }
             let positions = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_TRACK_POSITIONS_ID, ebml2.context.KIND_MASTER)
             add_child(mut doc, point, positions)
@@ -2053,6 +2471,615 @@ fn set_output_mode(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.close(move fd)?
 }
 
+/// Cite: mkclean.c LinkClusters. SimpleBlock is forbidden in v1 and DivX.
+fn reject_simple_blocks(doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, profile: u32) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if profile != matroska2.schema.PROFILE_MATROSKA_V1 && profile != matroska2.schema.PROFILE_DIVX {
+        return 0
+    }
+    for cluster in clusters {
+        for child in kids(doc, cluster) {
+            if ebml2.element.Document.body(doc, child).ebml_id != matroska2.schema.SIMPLE_BLOCK_ID {
+                continue
+            }
+            let msg = "Using SimpleBlock in profile '".clone()
+            msg.push(profile_c_name(profile))
+            msg.push("' at ")
+            msg.push(i64_dec(ebml2.element.element_position(doc, child)))
+            msg.push(" try \"--doctype 2\"\r\n")
+            write_err(msg)?
+            return -32
+        }
+    }
+    0
+}
+
+struct BlockRef {
+    node: corec.node.NodeId,
+    block: corec.node.NodeId,
+    is_simple: bool,
+    track: u64,
+    abs_ns: i64,
+    decode_ns: i64,
+    key: bool,
+    frames: u64,
+    /// Cite: mkclean.c block_info.FrameStartIndex. Frames already written
+    /// into an earlier cluster stay here until the block is finished.
+    frame_start: u64,
+}
+
+struct RemuxResult {
+    code: i32,
+    clusters: Vec<corec.node.NodeId>,
+}
+
+fn timestamp_byte_off(bytes: [u8]) -> u64 {
+    if bytes.len() == 0 {
+        return 1
+    }
+    if (bytes[0] & 0x80u8) != 0u8 { 1 } else { 2 }
+}
+
+/// Rewrite only the 16-bit block timestamp. Frame bytes stay as they were read.
+fn patch_block_timestamp(mut doc: ebml2.element.Document, id: corec.node.NodeId, local: i64) -> bool {
+    if local > 32767 || local < (0 - 32768) {
+        return false
+    }
+    let body = ebml2.element.Document.body(doc, id)
+    let bytes = body.bytes.clone()
+    let off = timestamp_byte_off(bytes)
+    if off + 1 >= bytes.len() {
+        return false
+    }
+    let bits = if local < 0 { local + 65536 } else { local }
+    bytes[off] = (bits / 256).to_u8()
+    bytes[off + 1] = (bits % 256).to_u8()
+    ebml2.scalar.set_binary(mut doc, id, bytes)
+    true
+}
+
+fn blocks_for_track(all: Vec<BlockRef>, track: u64) -> Vec<BlockRef> {
+    let out: Vec<BlockRef> = []
+    for item in all {
+        if item.track == track {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+fn count_track_blocks(all: Vec<BlockRef>, track: u64) -> u64 {
+    let n = 0u64
+    for item in all {
+        if item.track == track {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Cite: the B-frame decode-time tweak in mkclean.c remux.
+fn apply_decode_times(all: Vec<BlockRef>, track: u64) -> Vec<BlockRef> {
+    let seq = blocks_for_track(all.clone(), track)
+    let decoded: Vec<BlockRef> = []
+    let end = INVALID_TS
+    let i = 0u64
+    while i < seq.len() {
+        let item = seq[i].clone()
+        let block_time = item.abs_ns
+        let decode = block_time
+        if i + 1 < seq.len() && end != INVALID_TS {
+            let next_time = seq[i + 1].abs_ns
+            if block_time > next_time {
+                decode = end + ((block_time - next_time) / 4)
+            }
+        }
+        item.decode_ns = decode
+        end = decode
+        decoded.push(item)
+        i = i + 1
+    }
+    let out: Vec<BlockRef> = []
+    let used = 0u64
+    for item in all {
+        if item.track != track {
+            out.push(item.clone())
+        } else {
+            out.push(decoded[used].clone())
+            used = used + 1
+        }
+    }
+    out
+}
+
+fn thin_key_times(keys: Vec<i64>) -> Vec<i64> {
+    let kept: Vec<i64> = []
+    let prev = INVALID_TS
+    let i = 0u64
+    while i < keys.len() {
+        let t = keys[i]
+        let drop = false
+        if prev != INVALID_TS && t < prev + 1000000000 {
+            if i + 1 < keys.len() && keys[i + 1] < prev + 2000000000 {
+                drop = true
+            }
+        }
+        if !drop {
+            kept.push(t)
+            prev = t
+        }
+        i = i + 1
+    }
+    kept
+}
+
+fn delete_track_number(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, number: u64) {
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        if (child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0) == number {
+            delete_node(mut doc, track)
+            return
+        }
+    }
+}
+
+fn track_order_of(doc: ebml2.element.Document, tracks: corec.node.NodeId) -> Vec<u64> {
+    let main = main_track_number(doc, tracks)
+    let order: Vec<u64> = []
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
+        if main is .Some(m) && number == m {
+            continue
+        }
+        order.push(number)
+    }
+    if main is .Some(m) {
+        order.push(m)
+    }
+    order
+}
+
+fn set_cluster_raw(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, raw: u64) {
+    if find_id(doc, cluster, matroska2.schema.TIMESTAMP_ID) is .Some(ts) {
+        set_existing_uint(mut doc, ts, raw)
+        move_first(mut doc, cluster, ts)
+    } else {
+        let ts = make_uint(mut doc, cluster, matroska2.schema.TIMESTAMP_ID, raw)
+        move_first(mut doc, cluster, ts)
+    }
+}
+
+/// Truncate an IEEE-754 binary32 or binary64 value toward zero, matching C's `(int)` cast.
+fn ieee_trunc_i64(bits: u64, width: u8) -> i64 {
+    if width != 4 && width != 8 {
+        return 0
+    }
+    let frac_bits = if width == 8 { 52u64 } else { 23u64 }
+    let exp_bits = if width == 8 { 11u64 } else { 8u64 }
+    let bias = if width == 8 { 1023i64 } else { 127i64 }
+    let sign_shift = if width == 8 { 63u64 } else { 31u64 }
+    let sign = (bits >> sign_shift) & 1u64
+    let exp_mask = (1u64 << exp_bits) - 1u64
+    let frac_mask = (1u64 << frac_bits) - 1u64
+    let exp = ((bits >> frac_bits) & exp_mask).to_i64()
+    if exp == 0 || exp == exp_mask.to_i64() {
+        return 0
+    }
+    let mag = (1u64 << frac_bits) | (bits & frac_mask)
+    let shift = exp - bias - frac_bits.to_i64()
+    if shift >= 63 {
+        return 0
+    }
+    let whole = if shift >= 0 {
+        mag << shift.to_u64()
+    } else {
+        let n = (0 - shift).to_u64()
+        if n >= 64 { 0u64 } else { mag >> n }
+    }
+    if sign != 0 { 0 - whole.to_i64() } else { whole.to_i64() }
+}
+
+fn audio_codec(doc: ebml2.element.Document, tracks: corec.node.NodeId, number: u64) -> str {
+    if track_node(doc, tracks, number) is .Some(track) {
+        return child_text(doc, track, matroska2.schema.CODEC_ID_ID)
+    }
+    ""
+}
+
+fn audio_rate_hz(doc: ebml2.element.Document, tracks: corec.node.NodeId, number: u64) -> i64 {
+    if track_node(doc, tracks, number) is .Some(track) {
+        if find_id(doc, track, matroska2.schema.AUDIO_ID) is .Some(audio) {
+            if find_id(doc, audio, matroska2.schema.SAMPLING_FREQUENCY_ID) is .Some(freq) {
+                let body = ebml2.element.Document.body(doc, freq)
+                return ieee_trunc_i64(body.float_bits, body.float_width)
+            }
+        }
+    }
+    0
+}
+
+/// Cite: MATROSKA_BlockProcessFrameDurations for A_AAC. 1024 samples per frame.
+/// Vorbis stays deferred (#47), so this returns INVALID_TS for every other codec.
+fn aac_frame_ns(doc: ebml2.element.Document, tracks: corec.node.NodeId, number: u64) -> i64 {
+    let codec = audio_codec(doc, tracks, number)
+    let aac = codec == "A_AAC" || (codec.len() >= 6 && codec[0..6] == "A_AAC/")
+    if !aac {
+        return INVALID_TS
+    }
+    let rate = audio_rate_hz(doc, tracks, number)
+    if rate <= 0 {
+        return INVALID_TS
+    }
+    matroska2.block.scale64(1000000000, 1024, rate)
+}
+
+/// Exclusive end index of frames whose end is still before `master_end`.
+fn frames_that_fit(abs_ns: i64, dur: i64, count: u64, start: u64, master_end: i64) -> u64 {
+    let i = start
+    while i < count {
+        let end = abs_ns + dur * (i.to_i64() + 1)
+        if end >= master_end {
+            break
+        }
+        i = i + 1
+    }
+    i
+}
+
+fn loaded_simple(doc: ebml2.element.Document, item: BlockRef) -> Option<matroska2.block.Block> {
+    let bytes = ebml2.element.Document.body(doc, item.block).bytes.clone()
+    try {
+        let parsed = matroska2.block.parse_block(bytes.clone(), item.is_simple)?
+        let _ok = matroska2.block.block_read_data(mut parsed, bytes)?
+        Option<matroska2.block.Block>.Some(parsed)
+    } catch {
+        matroska2.block.BlockError.Truncated => .None,
+        matroska2.block.BlockError.Invalid => .None,
+        matroska2.block.BlockError.BadLace => .None,
+        matroska2.block.BlockError.NotLoaded => .None,
+        matroska2.block.BlockError.Deferred => .None,
+    }
+}
+
+/// Write frames `[from, to)` as a new SimpleBlock. Cite: BlockAppendFrame + RenderBlockData.
+fn place_aac_slice(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, item: BlockRef, from: u64, to: u64, cluster_ns: i64, write_scale: i64, dur: i64) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let parsed = loaded_simple(doc, item.clone())
+    if parsed is .None {
+        write_err("Impossible to remux, error appending a block\r\n")?
+        return -46
+    }
+    let source = match parsed {
+        .Some(block) => block,
+        .None => return -46,
+    }
+    let out = matroska2.block.new_block(true)
+    matroska2.block.block_set_track(mut out, source.track_number)
+    // Cite: BlockProcessFrameDurations sets IsKeyframe for A_AAC before the copy.
+    matroska2.block.block_set_keyframe(mut out, true)
+    matroska2.block.block_set_discardable(mut out, source.is_discardable)
+    matroska2.block.block_set_invisible(mut out, source.invisible)
+    let i = from
+    while i < to {
+        let frame = try {
+            matroska2.block.block_get_frame(source.clone(), i, true)?
+        } catch {
+            matroska2.block.BlockError.Truncated => {
+                write_err("Impossible to remux, error appending a block\r\n")?
+                return -46
+            },
+            matroska2.block.BlockError.Invalid => {
+                write_err("Impossible to remux, error appending a block\r\n")?
+                return -46
+            },
+            matroska2.block.BlockError.BadLace => {
+                write_err("Impossible to remux, error appending a block\r\n")?
+                return -46
+            },
+            matroska2.block.BlockError.NotLoaded => {
+                write_err("Impossible to remux, error appending a block\r\n")?
+                return -46
+            },
+            matroska2.block.BlockError.Deferred => {
+                write_err("Impossible to remux, error appending a block\r\n")?
+                return -46
+            },
+        }
+        let stamp = item.abs_ns + dur * i.to_i64()
+        matroska2.block.block_append_frame(mut out, frame.data, stamp, dur, cluster_ns, write_scale)
+        i = i + 1
+    }
+    let rendered = try {
+        matroska2.block.render_block(mut out)?
+    } catch {
+        matroska2.block.BlockError.NotLoaded => {
+            write_err("Impossible to remux, the TimestampScale may be too low, try --timecodescale 1000000\r\n")?
+            return -46
+        },
+        matroska2.block.BlockError.Truncated => {
+            write_err("Impossible to remux, error appending a block\r\n")?
+            return -46
+        },
+        matroska2.block.BlockError.Invalid => {
+            write_err("Impossible to remux, error appending a block\r\n")?
+            return -46
+        },
+        matroska2.block.BlockError.BadLace => {
+            write_err("Impossible to remux, error appending a block\r\n")?
+            return -46
+        },
+        matroska2.block.BlockError.Deferred => {
+            write_err("Impossible to remux, error appending a block\r\n")?
+            return -46
+        },
+    }
+    let id = ebml2.element.Document.create(mut doc, matroska2.schema.SIMPLE_BLOCK_ID, ebml2.context.KIND_BINARY)
+    ebml2.scalar.set_binary(mut doc, id, rendered)
+    let err = ebml2.element.append_child(mut doc, cluster, id)
+    if err != corec.error.ERR_NONE {
+        write_err("Impossible to remux, error appending a block\r\n")?
+        return -46
+    }
+    0
+}
+
+fn place_remux_block(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, item: BlockRef, cluster_ns: i64, write_scale: i64) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let local = matroska2.block.scale64(item.abs_ns - cluster_ns, 1, write_scale)
+    if !patch_block_timestamp(mut doc, item.block, local) {
+        write_err("Impossible to remux, the TimestampScale may be too low, try --timecodescale 1000000\r\n")?
+        return -46
+    }
+    let err = ebml2.element.append_child(mut doc, cluster, item.node)
+    if err != corec.error.ERR_NONE {
+        write_err("Impossible to remux, error appending a block\r\n")?
+        return -46
+    }
+    let pos = ebml2.element.element_position(doc, item.block)
+    if pos != corec.error.INVALID_FILEPOS && ebml2.element.element_position(doc, cluster) == corec.error.INVALID_FILEPOS {
+        ebml2.element.force_position(mut doc, cluster, pos, pos, pos)
+    }
+    0
+}
+
+/// Cite: mkclean.c Remux cluster rebuild (~2432). A laced A_AAC block that
+/// crosses the next cluster is split on 1024-sample frames. Vorbis durations
+/// stay deferred (#47), so those laced blocks stay whole for a later cluster.
+fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, read_scale: i64, write_scale: i64, quiet: bool, reg: ebml2.context.Registry, profile: u32, unsafe: bool) -> RemuxResult needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !quiet {
+        write_err("Remuxing...\r\n")?
+    }
+    let all: Vec<BlockRef> = []
+    for cluster in clusters.clone() {
+        let raw = child_uint(doc, cluster, matroska2.schema.TIMESTAMP_ID)?? 0
+        let cluster_ns = raw.to_i64() * read_scale
+        for child in kids(doc, cluster) {
+            let eid = ebml2.element.Document.body(doc, child).ebml_id
+            if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+                let parsed = try {
+                    matroska2.block.parse_block(ebml2.element.Document.body(doc, child).bytes.clone(), true)?
+                } catch {
+                    u => continue,
+                }
+                let frames = matroska2.block.block_get_frame_count(parsed.clone())
+                all.push(BlockRef {
+                    node: child,
+                    block: child,
+                    is_simple: true,
+                    track: parsed.track_number,
+                    abs_ns: cluster_ns + parsed.local_timestamp * read_scale,
+                    decode_ns: 0,
+                    key: parsed.is_keyframe,
+                    frames: frames,
+                    frame_start: 0,
+                })
+            } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                    let parsed = try {
+                        matroska2.block.parse_block(ebml2.element.Document.body(doc, block).bytes.clone(), false)?
+                    } catch {
+                        u => continue,
+                    }
+                    let frames = matroska2.block.block_get_frame_count(parsed.clone())
+                    let key = find_id(doc, child, matroska2.schema.REFERENCE_BLOCK_ID) is .None
+                    all.push(BlockRef {
+                        node: child,
+                        block: block,
+                        is_simple: false,
+                        track: parsed.track_number,
+                        abs_ns: cluster_ns + parsed.local_timestamp * read_scale,
+                        decode_ns: 0,
+                        key: key,
+                        frames: frames,
+                        frame_start: 0,
+                    })
+                }
+            }
+        }
+    }
+    let guard = 0u64
+    while guard < 64 {
+        guard = guard + 1
+        let main = main_track_number(doc, tracks)
+        if main is .None {
+            write_err("Could not find an audio or video track to use as main track")?
+            write_err("Impossible to remux without a proper track to use\r\n")?
+            return RemuxResult { code: 1, clusters: clusters.clone() }
+        }
+        let order = track_order_of(doc, tracks)
+        let removed = false
+        for number in order.clone() {
+            if count_track_blocks(all.clone(), number) == 0 {
+                if !quiet {
+                    let msg = "Track ".clone()
+                    msg.push(u64_dec(number))
+                    msg.push(" has no blocks! Deleting...\r\n")
+                    write_err(msg)?
+                }
+                delete_track_number(mut doc, tracks, number)
+                removed = true
+                break
+            }
+        }
+        if !removed {
+            break
+        }
+    }
+    let main_now = main_track_number(doc, tracks)
+    if main_now is .None {
+        write_err("Could not find an audio or video track to use as main track")?
+        write_err("Impossible to remux without a proper track to use\r\n")?
+        return RemuxResult { code: 1, clusters: clusters.clone() }
+    }
+    let main_num = match main_now {
+        .Some(n) => n,
+        .None => return RemuxResult { code: 1, clusters: clusters.clone() },
+    }
+    let order = track_order_of(doc, tracks)
+    let timed = all.clone()
+    for number in order.clone() {
+        timed = apply_decode_times(timed.clone(), number)
+    }
+    let main_blocks = blocks_for_track(timed.clone(), main_num)
+    let keys: Vec<i64> = []
+    for item in main_blocks {
+        if item.key {
+            keys.push(item.decode_ns)
+        }
+    }
+    if keys.len() == 0 {
+        let msg = "Impossible to remux, no keyframe found for track ".clone()
+        msg.push(u64_dec(main_num))
+        msg.push("\r\n")
+        write_err(msg)?
+        return RemuxResult { code: 1, clusters: clusters.clone() }
+    }
+    let bounds = thin_key_times(keys)
+    if !quiet {
+        write_err("Reclustering...\r\n")?
+    }
+    let max_track = 0u64
+    for item in timed.clone() {
+        if item.track > max_track {
+            max_track = item.track
+        }
+    }
+    let groups: Vec<Vec<BlockRef>> = []
+    let gi = 0u64
+    while gi <= max_track {
+        groups.push(blocks_for_track(timed.clone(), gi))
+        gi = gi + 1
+    }
+    let cursor: Vec<u64> = []
+    let ci = 0u64
+    while ci <= max_track {
+        cursor.push(0)
+        ci = ci + 1
+    }
+    let made: Vec<corec.node.NodeId> = []
+    let last_main_pos = corec.error.INVALID_FILEPOS
+    let bi = 0u64
+    while bi < bounds.len() {
+        let cluster_ns = bounds[bi]
+        let master_end = if bi + 1 < bounds.len() { bounds[bi + 1] } else { INVALID_TS }
+        let cluster = ebml2.element.Document.create(mut doc, matroska2.schema.CLUSTER_ID, ebml2.context.KIND_MASTER)
+        let raw_i = matroska2.block.scale64(cluster_ns, 1, write_scale)
+        let raw_u = if raw_i < 0 { 0u64 } else { raw_i.to_u64() }
+        set_cluster_raw(mut doc, cluster, raw_u)
+        made.push(cluster)
+        // Cite: mkclean.c ForcePosition from the next main block (pBlockInfo
+        // after MainBlockEnd). The last cluster with one main block left keeps
+        // the previous main block's position.
+        if cursor[main_num] + 1 < groups[main_num].len() {
+            let peek = groups[main_num][cursor[main_num] + 1].block
+            let pos = ebml2.element.element_position(doc, peek)
+            if pos != corec.error.INVALID_FILEPOS {
+                ebml2.element.force_position(mut doc, cluster, pos, pos, pos)
+            }
+        } else if last_main_pos != corec.error.INVALID_FILEPOS {
+            ebml2.element.force_position(mut doc, cluster, last_main_pos, last_main_pos, last_main_pos)
+        }
+        let reached = false
+        let spin = 0u64
+        while !reached && cursor[main_num] < groups[main_num].len() {
+            spin = spin + 1
+            if spin > 1000000 {
+                break
+            }
+            let main_end = if cursor[main_num] + 1 >= groups[main_num].len() {
+                INVALID_TS
+            } else {
+                groups[main_num][cursor[main_num] + 1].decode_ns
+            }
+            let oi = 0u64
+            while oi < order.len() {
+                let tr = order[oi]
+                while tr < groups.len() && cursor[tr] < groups[tr].len() {
+                    let next_end = if cursor[tr] + 1 >= groups[tr].len() {
+                        INVALID_TS
+                    } else {
+                        groups[tr][cursor[tr] + 1].decode_ns
+                    }
+                    let item = groups[tr][cursor[tr]].clone()
+                    if item.decode_ns > main_end && tr != main_num {
+                        break
+                    }
+                    // Cite: mkclean.c relacing. FrameStartIndex != 0 continues a
+                    // split. A laced block whose next block starts after this
+                    // cluster is split when A_AAC frame durations are known.
+                    let dur = aac_frame_ns(doc, tracks, item.track)
+                    let crossing = main_end != INVALID_TS && next_end > master_end && tr != main_num && item.frames > 1
+                    if item.is_simple && (item.frame_start != 0 || (crossing && dur != INVALID_TS)) {
+                        let take = frames_that_fit(item.abs_ns, dur, item.frames, item.frame_start, master_end)
+                        if item.frame_start == 0 && take == item.frames {
+                            break
+                        }
+                        if take == item.frame_start {
+                            break
+                        }
+                        let placed = place_aac_slice(mut doc, cluster, item.clone(), item.frame_start, take, cluster_ns, write_scale, dur)?
+                        if placed != 0 {
+                            return RemuxResult { code: placed, clusters: made }
+                        }
+                        if take == item.frames {
+                            cursor[tr] = cursor[tr] + 1
+                        } else {
+                            let saved = item.clone()
+                            saved.frame_start = take
+                            groups[tr][cursor[tr]] = saved
+                            break
+                        }
+                    } else if crossing {
+                        break
+                    } else {
+                        let placed = place_remux_block(mut doc, cluster, item.clone(), cluster_ns, write_scale)?
+                        if placed != 0 {
+                            return RemuxResult { code: placed, clusters: made }
+                        }
+                        cursor[tr] = cursor[tr] + 1
+                        if tr == main_num {
+                            last_main_pos = ebml2.element.element_position(doc, item.block)
+                            if main_end == INVALID_TS || next_end == master_end {
+                                reached = true
+                            }
+                            break
+                        }
+                    }
+                }
+                oi = oi + 1
+            }
+        }
+        let _kept = reduce_size(mut doc, cluster, reg, profile, quiet, unsafe)?
+        bi = bi + 1
+    }
+    for old in clusters {
+        delete_node(mut doc, old)
+    }
+    RemuxResult { code: 0, clusters: made }
+}
+
 fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
     if !ebml2.parse.buffer_starts_with_ebml_head(data) {
         write_err("EBML head not found! Are you sure it's a matroska/webm file?\r\n")?
@@ -2137,6 +3164,16 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         profile = matroska2.schema.PROFILE_MATROSKA_V4
     } else if profile == matroska2.schema.PROFILE_MATROSKA_V1 && doc_version == 5 {
         profile = matroska2.schema.PROFILE_MATROSKA_V5
+    }
+    let src_profile = profile
+    if flags.doctype >= 1 && flags.doctype <= 7 {
+        profile = profile_from_doctype(flags.doctype)
+    }
+    // Cite: mkclean.c. WebM clears Optimize before clusters are read.
+    let flags = flags
+    if profile == matroska2.schema.PROFILE_WEBM {
+        flags.optimize = false
+        flags.unoptimize = true
     }
     let head_end = ebml2.element.end_position(doc, head)
     let scan = if head_end > 0 { head_end.to_u64() } else { 0 }
@@ -2273,13 +3310,13 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     if tracks is .None {
         write_err("Warning: the source Segment has no Track Info section (can be a chapter file)\r\n")?
     }
-    let has_attachments = attachments is .Some(_)
     if tracks is .Some(track_id) {
-        let cleaned = clean_tracks(mut doc, track_id, has_attachments, flags.quiet)?
-        if cleaned != 0 {
+        let cleaned = clean_tracks(mut doc, track_id, attachments, flags.quiet, profile, src_profile, flags.alt_3d, flags.alt_track)?
+        if cleaned.code != 0 {
             write_err("No Tracks left to use!\r\n")?
-            return RemuxOutput { code: cleaned, bytes: [] }
+            return RemuxOutput { code: cleaned.code, bytes: [] }
         }
+        profile = cleaned.profile
         if !flags.unsafe {
             let _ = ebml2.master.use_checksum(mut doc, track_id, true)
             for track in kids(doc, track_id) {
@@ -2289,13 +3326,27 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
             }
         }
     }
+    if flags.alt_3d && !profile_allows_alt3d(profile) {
+        let msg = "Using --alt-3d in profile '".clone()
+        msg.push(profile_c_name(profile))
+        msg.push("' try \"--doctype 3\"\r\n")
+        write_err(msg)?
+        return RemuxOutput { code: 0, bytes: [] }
+    }
     if !flags.unsafe {
         let _ = ebml2.master.use_checksum(mut doc, info_id, true)
     }
     let old_scale = child_uint(doc, info_id, matroska2.schema.TIMESTAMP_SCALE_ID)?? 1000000
     let scale = old_scale
-    while scale < MIN_TIMESTAMP_SCALE {
-        scale = scale * 2
+    if flags.timestamp_scale > 0 {
+        scale = flags.timestamp_scale.to_u64()
+    } else {
+        while scale < MIN_TIMESTAMP_SCALE {
+            scale = scale * 2
+        }
+    }
+    if !flags.live && scale != old_scale {
+        rescale_duration(mut doc, info_id, old_scale, scale)?
     }
     if find_id(doc, info_id, matroska2.schema.TIMESTAMP_SCALE_ID) is .Some(ts) {
         set_existing_uint(mut doc, ts, scale)
@@ -2326,8 +3377,30 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     }
     let laced: Vec<bool> = []
     if tracks is .Some(track_id) {
+        let simple = reject_simple_blocks(doc, clusters.clone(), profile)?
+        if simple != 0 {
+            return RemuxOutput { code: simple, bytes: [] }
+        }
         laced = link_clusters(mut doc, clusters.clone(), track_id, reg, profile, flags.quiet, flags.unsafe)?
         apply_lacing_flags(mut doc, track_id, laced)
+        // Cite: mkclean.c prints "Optimizing..." and scans headers before remux.
+        if flags.optimize && !flags.unoptimize && !flags.quiet {
+            write_err("Optimizing...\r\n")?
+        }
+        if flags.remux_flag {
+            let rebuilt = rebuild_remux(mut doc, clusters.clone(), track_id, old_scale.to_i64(), scale.to_i64(), flags.quiet, reg, profile, flags.unsafe)?
+            if rebuilt.code == 1 {
+                return RemuxOutput { code: 0, bytes: [] }
+            }
+            if rebuilt.code != 0 {
+                return RemuxOutput { code: rebuilt.code, bytes: [] }
+            }
+            clusters = rebuilt.clusters
+            if source_cues is .Some(id) {
+                delete_node(mut doc, id)
+                source_cues = .None
+            }
+        }
         apply_track_compression(mut doc, clusters.clone(), track_id, profile, flags)?
     } else {
         let i = 0
@@ -2352,7 +3425,8 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         if kept_cues is .Some(id) {
             cue_refs = link_kept_cues(mut doc, id, clusters.clone(), scale, total_size, phases, flags.quiet)?
         } else if tracks is .Some(track_id) {
-            cue_refs = generate_cues(mut doc, clusters.clone(), track_id, scale.to_i64(), total_size, 2, phases, flags.quiet)?
+            let cue_stored = if flags.remux_flag { scale } else { old_scale }
+            cue_refs = generate_cues(mut doc, clusters.clone(), track_id, cue_stored.to_i64(), scale.to_i64(), total_size, 2, phases, flags.quiet)?
         }
     }
     let cues_id = cues_master(doc, cue_refs.clone())
@@ -2578,7 +3652,7 @@ pub fn fold_exit(code: i32) -> u8 {
 test "writing app regression keeps the lavf source" {
     let flags = Phase1Flags {
         regression: true, quiet: false, live: false, unsafe: false, keep_cues: false,
-        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
+        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1, doctype: 0, timestamp_scale: 0, alt_3d: false, alt_track: 0 - 1,
     }
     assert writing_app("Lavf61.7.103", "Lavf61.7.103", flags) == "mkclean regression from Lavf61.7.103"
 }
@@ -2586,7 +3660,7 @@ test "writing app regression keeps the lavf source" {
 test "writing app skips a mkclean 0.9 prefix only at the start" {
     let flags = Phase1Flags {
         regression: true, quiet: true, live: false, unsafe: false, keep_cues: false,
-        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
+        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1, doctype: 0, timestamp_scale: 0, alt_3d: false, alt_track: 0 - 1,
     }
     let mux = "libebml2 v0.21.3 + libmatroska2 v0.22.3"
     let writing = "mkclean 0.9.0 o from Lavf61.7.103"
@@ -2614,7 +3688,7 @@ test "default flags regression rewrites the ffmpeg corpus" {
     provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
         let flags = Phase1Flags {
             regression: true, quiet: false, live: false, unsafe: false, keep_cues: false,
-            remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
+            remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1, doctype: 0, timestamp_scale: 0, alt_3d: false, alt_track: 0 - 1,
         }
         let candidates: Vec<str> = []
         candidates.push("test-corpus/test-ffmpeg-default.mkv")
@@ -2666,7 +3740,7 @@ test "hard link destination is refused and the source stays" {
         assert same_inode("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv")
         let flags = Phase1Flags {
             regression: true, quiet: true, live: false, unsafe: false, keep_cues: false,
-            remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
+            remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1, doctype: 0, timestamp_scale: 0, alt_3d: false, alt_track: 0 - 1,
         }
         let code = run_remux("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv", flags)?
         assert code < 0
@@ -2799,7 +3873,7 @@ test "track encoding follows optimize, no-optimize, and compalgo" {
 fn edge_flags(quiet: bool) -> Phase1Flags {
     Phase1Flags {
         regression: true, quiet: quiet, live: false, unsafe: false, keep_cues: false,
-        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
+        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1, doctype: 0, timestamp_scale: 0, alt_3d: false, alt_track: 0 - 1,
     }
 }
 

@@ -76,6 +76,100 @@ fn blank_cmd() -> Mkclean {
     }
 }
 
+/// Cite: mkclean.c --doctype string compare. Only the tokens "1".."7" are valid.
+fn doctype_code(text: str) -> i32 {
+    if text == "1" { 1 }
+    else if text == "2" { 2 }
+    else if text == "3" { 3 }
+    else if text == "4" { 4 }
+    else if text == "5" { 5 }
+    else if text == "6" { 6 }
+    else if text == "7" { 7 }
+    else { 0 }
+}
+
+/// Cite: StringToInt. A leading minus is kept. The first non-digit stops the scan.
+fn parse_i64_text(text: str) -> i64 {
+    let n = 0i64
+    let i = 0u64
+    let neg = false
+    if text.len() > 0 && text.byte(0) == 45u8 {
+        neg = true
+        i = 1
+    }
+    let any = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        any = true
+        n = n * 10 + (b - 48u8).to_i64()
+        i = i + 1
+    }
+    if !any {
+        return 0
+    }
+    if neg { 0 - n } else { n }
+}
+
+fn hex_digit(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 97u8).to_i32() + 10
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 65u8).to_i32() + 10
+    }
+    0 - 1
+}
+
+/// Cite: corec StringToInt64. `stscanf(In, "0x%8x%8x")`. Anything else, including
+/// decimal `--timecodescale 500000`, is 0 and means "keep the source scale".
+fn string_to_int64(text: str) -> i64 {
+    if text.len() < 2 || text.byte(0) != 48u8 || text.byte(1) != 120u8 {
+        return 0
+    }
+    let i = 2u64
+    let hi = 0i64
+    let n = 0u64
+    while n < 8 && i < text.len() {
+        let h = hex_digit(text.byte(i))
+        if h < 0 {
+            break
+        }
+        hi = hi * 16 + h.to_i64()
+        i = i + 1
+        n = n + 1
+    }
+    let lo = 0i64
+    n = 0
+    while n < 8 && i < text.len() {
+        let h = hex_digit(text.byte(i))
+        if h < 0 {
+            break
+        }
+        lo = lo * 16 + h.to_i64()
+        i = i + 1
+        n = n + 1
+    }
+    if hi >= 2147483648i64 {
+        hi = hi - 4294967296i64
+    }
+    if lo >= 2147483648i64 {
+        lo = lo - 4294967296i64
+    }
+    if hi >= 0 && lo >= 0 {
+        return hi * 4294967296i64 + lo
+    }
+    if hi < 0 && lo >= 0 && hi > -2147483648i64 {
+        return hi * 4294967296i64 + lo
+    }
+    0
+}
+
 fn flags_of(cmd: Mkclean) -> app.pipeline.Phase1Flags {
     // Cite: mkclean.c --optimize / --optimize_nv / --no-optimize. The later of
     // --optimize and --optimize_nv sets OptimizeVideo. --no-optimize wins.
@@ -83,20 +177,36 @@ fn flags_of(cmd: Mkclean) -> app.pipeline.Phase1Flags {
     // --optimize sets OptimizeVideo. --optimize_nv clears it. Both: --optimize wins.
     let optimize_video = cmd.optimize || !cmd.optimize_nv
     let alt = false
-    if cmd.alt_3d is .Some(_) {
+    let alt_track = 0 - 1
+    if cmd.alt_3d is .Some(v) {
         alt = true
+        alt_track = parse_i64_text(v)
     }
+    let doctype = 0i32
+    if cmd.doctype is .Some(v) {
+        doctype = doctype_code(v)
+    }
+    let timestamp_scale = 0i64
+    if cmd.timecodescale is .Some(v) {
+        timestamp_scale = string_to_int64(v)
+    }
+    // Cite: mkclean.c writing-app. --alt-3d sets Remux only outside --regression.
+    let remux_flag = cmd.remux || (alt && !cmd.regression)
     app.pipeline.Phase1Flags {
         regression: cmd.regression,
         quiet: cmd.quiet,
         live: cmd.live,
         unsafe: cmd.unsafe,
         keep_cues: cmd.keep_cues,
-        remux_flag: cmd.remux || alt,
+        remux_flag: remux_flag,
         optimize: opt && !cmd.no_optimize,
         optimize_video: optimize_video,
         unoptimize: cmd.no_optimize,
         comp_algo: comp_algo_of(cmd),
+        doctype: doctype,
+        timestamp_scale: timestamp_scale,
+        alt_3d: alt,
+        alt_track: alt_track,
     }
 }
 
@@ -115,7 +225,83 @@ fn is_dash_opt(a: str) -> bool {
 }
 
 fn takes_value(a: str) -> bool {
-    a == "--doctype" || a == "--timecodescale" || a == "--compalgo" || a == "--alt-3d" || a == "--read-buffer" || a == "--write-buffer"
+    a == "--doctype" || a == "--timecodescale" || a == "--compalgo" || a == "--alt-3d"
+}
+
+fn has_prefix(a: str, prefix: str) -> bool {
+    if a.len() < prefix.len() {
+        return false
+    }
+    let i = 0u64
+    while i < prefix.len() {
+        if a.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn suffix_at(a: str, at: u64) -> str {
+    let out = "".clone()
+    let i = at
+    while i < a.len() {
+        out.push_byte(a.byte(i))
+        i = i + 1
+    }
+    out
+}
+
+/// Cite: mkclean.c BufferKiBFromArg. `.None` means the token is not a size
+/// and the caller must not consume it. A leading '+' or '-' is optional.
+/// Overflow and values above 16384 become 16385 so the range check fails.
+fn buffer_kib_from_arg(token: str) -> Option<i64> {
+    if token.len() == 0 {
+        return .None
+    }
+    let i = 0u64
+    let neg = false
+    let b0 = token.byte(0)
+    if b0 == 43u8 || b0 == 45u8 {
+        neg = b0 == 45u8
+        i = 1
+        if i >= token.len() {
+            return .None
+        }
+    }
+    if token.byte(i) < 48u8 || token.byte(i) > 57u8 {
+        return .None
+    }
+    let v = 0u64
+    while i < token.len() {
+        let b = token.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if v > (1000000u64 - d) / 10u64 {
+            v = 1000001
+        } else {
+            v = v * 10 + d
+        }
+        i = i + 1
+    }
+    if neg {
+        return .Some(0 - 1)
+    }
+    if v > 16384u64 {
+        return .Some(16385)
+    }
+    .Some(v.to_i64())
+}
+
+fn buffer_invalid_msg(name: str, spec: str) -> str {
+    let msg = "Invalid ".clone()
+    msg.push(name)
+    msg.push(" size \"")
+    msg.push(spec)
+    msg.push("\" (expected 4..16384 KiB)\r\n")
+    msg
 }
 
 struct CliParsed {
@@ -125,6 +311,8 @@ struct CliParsed {
     unknown_open: Option<str>,
     /// Option after a path, or an extra positional. Exit -2, do not remux.
     rejected: Option<str>,
+    /// Cite: ApplyBufferOption. Set before any file is opened. Exit -8.
+    buffer_error: Option<str>,
     cmd: Mkclean,
 }
 
@@ -135,6 +323,7 @@ fn parse_cli(args: Vec<str>) -> CliParsed {
     let show_help = false
     let unknown_open: Option<str> = .None
     let rejected: Option<str> = .None
+    let buffer_error: Option<str> = .None
     let positional: u64 = 0
     let i: u64 = 1
     while i < args.len() {
@@ -163,6 +352,56 @@ fn parse_cli(args: Vec<str>) -> CliParsed {
                 cmd.no_optimize = true
             } else if a == "--unsafe" {
                 cmd.unsafe = true
+            } else if a == "--read-buffer" || a == "--write-buffer" || has_prefix(a, "--read-buffer=") || has_prefix(a, "--write-buffer=") {
+                // Cite: mkclean.c ApplyBufferOption. Default 64 KiB when the
+                // next token is not a size. `=N` is part of this argv token.
+                let name = "--read-buffer".clone()
+                let equals: Option<str> = .None
+                if a == "--write-buffer" || has_prefix(a, "--write-buffer=") {
+                    name = "--write-buffer".clone()
+                }
+                if has_prefix(a, "--read-buffer=") {
+                    equals = .Some(suffix_at(a, 14))
+                } else if has_prefix(a, "--write-buffer=") {
+                    equals = .Some(suffix_at(a, 15))
+                }
+                let kib = 64i64
+                let bad = false
+                let shown = "".clone()
+                if equals is .Some(spec) {
+                    shown = spec.clone()
+                    if buffer_kib_from_arg(spec) is .Some(n) {
+                        kib = n
+                    } else {
+                        bad = true
+                    }
+                    if kib < 4 || kib > 16384 {
+                        bad = true
+                    }
+                } else if i + 1 < args.len() {
+                    let next = args[i + 1].clone()
+                    if buffer_kib_from_arg(next.clone()) is .Some(n) {
+                        i = i + 1
+                        shown = next
+                        kib = n
+                        if kib < 4 || kib > 16384 {
+                            bad = true
+                        }
+                    }
+                }
+                if bad {
+                    buffer_error = .Some(buffer_invalid_msg(name, shown))
+                    break
+                }
+                let stored = "64".clone()
+                if shown.len() > 0 {
+                    stored = shown.clone()
+                }
+                if name == "--write-buffer" {
+                    cmd.write_buffer = .Some(stored)
+                } else {
+                    cmd.read_buffer = .Some(stored)
+                }
             } else if takes_value(a) {
                 if i + 1 >= args.len() {
                     rejected = .Some(a)
@@ -178,11 +417,6 @@ fn parse_cli(args: Vec<str>) -> CliParsed {
                     cmd.compalgo = .Some(v)
                 } else if a == "--alt-3d" {
                     cmd.alt_3d = .Some(v)
-                    cmd.remux = true
-                } else if a == "--read-buffer" {
-                    cmd.read_buffer = .Some(v)
-                } else if a == "--write-buffer" {
-                    cmd.write_buffer = .Some(v)
                 }
             } else if args.len() > 2 && i < args.len() - 2 {
                 unknown_open = .Some(a.clone())
@@ -212,6 +446,7 @@ fn parse_cli(args: Vec<str>) -> CliParsed {
         show_help: show_help,
         unknown_open: unknown_open,
         rejected: rejected,
+        buffer_error: buffer_error,
         cmd: cmd,
     }
 }
@@ -247,11 +482,24 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { st
         return 255
     }
     let parsed = parse_cli(args)
+    if parsed.buffer_error is .Some(msg) {
+        std.sys.Stdio.write_err_bytes(msg)?
+        return 248
+    }
     if parsed.cmd.compalgo is .Some(v) {
         if v != "0" {
             let msg = "Unsupported compression algorithm ".clone()
             msg.push(v)
             msg.push(" (0: zlib)\r\n")
+            std.sys.Stdio.write_err_bytes(msg)?
+            return 248
+        }
+    }
+    if parsed.cmd.doctype is .Some(v) {
+        if doctype_code(v) == 0 {
+            let msg = "Unknown doctype ".clone()
+            msg.push(v)
+            msg.push("\r\n")
             std.sys.Stdio.write_err_bytes(msg)?
             return 248
         }
@@ -291,6 +539,26 @@ fn with_program_name(args: Vec<str>) -> Vec<str> {
     out
 }
 
+test "unknown doctype exits -8 and does not write" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        std.sys.Fs.write("in.mkv", raw)?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--doctype")
+        args.push("99")
+        args.push("in.mkv")
+        args.push("out.mkv")
+        let code = dispatch(args)?
+        assert code == 248
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "Unknown doctype 99\r\n"
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
 test "invalid compalgo exits -8 with the C message" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let raw: Vec<u8> = []
@@ -308,6 +576,93 @@ test "invalid compalgo exits -8 with the C message" {
         assert out == "Unsupported compression algorithm 1 (0: zlib)\r\n"
         let left = std.sys.Fs.exists("out.mkv")?
         assert !left
+    }
+}
+
+fn buffer_size_message(name: str, spec: str) -> str {
+    let msg = "Invalid ".clone()
+    msg.push(name)
+    msg.push(" size \"")
+    msg.push(spec)
+    msg.push("\" (expected 4..16384 KiB)\r\n")
+    msg
+}
+
+/// Cite: mkclean.c ApplyBufferOption. A size outside 4..16384 exits -8
+/// before any file is opened. The `=N` form is one argv token.
+test "invalid read buffer exits -8 and does not write" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        std.sys.Fs.write("in.mkv", raw)?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--read-buffer")
+        args.push("2")
+        args.push("in.mkv")
+        args.push("out.mkv")
+        let code = dispatch(args)?
+        assert code == 248
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == buffer_size_message("--read-buffer", "2")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+test "invalid write-buffer equals form exits -8 and does not write" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        std.sys.Fs.write("in.mkv", raw)?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--write-buffer=3")
+        args.push("in.mkv")
+        args.push("out.mkv")
+        let code = dispatch(args)?
+        assert code == 248
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == buffer_size_message("--write-buffer", "3")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+/// Cite: BufferKiBFromArg. A non-numeric next token is not a size, so the
+/// flag keeps the 64 KiB default and the token stays the source path.
+test "bare read-buffer does not consume the source path" {
+    let args: Vec<str> = []
+    args.push("mkclean")
+    args.push("--read-buffer")
+    args.push("in.mkv")
+    args.push("out.mkv")
+    let parsed = parse_cli(args)
+    if parsed.cmd.src is .Some(src) {
+        assert src == "in.mkv"
+    } else {
+        assert false
+    }
+    if parsed.cmd.dst is .Some(dst) {
+        assert dst == "out.mkv"
+    } else {
+        assert false
+    }
+}
+
+test "read-buffer leaves a following flag in place" {
+    let args: Vec<str> = []
+    args.push("mkclean")
+    args.push("--read-buffer")
+    args.push("--regression")
+    args.push("in.mkv")
+    args.push("out.mkv")
+    let parsed = parse_cli(args)
+    assert parsed.cmd.regression
+    if parsed.cmd.src is .Some(src) {
+        assert src == "in.mkv"
+    } else {
+        assert false
     }
 }
 
@@ -754,5 +1109,114 @@ test "live writes junk, drops cues, and matches C mkclean" {
             i = i + 1
         }
         assert junk == 1
+    }
+}
+
+/// Cite: corec StringToInt64 (`0x%8x%8x` only). Decimal `--timecodescale` is 0,
+/// so the output stays on the source scale and matches `--regression`.
+test "decimal timecodescale is zero and keeps the regression bytes" {
+    let cmd = blank_cmd()
+    cmd.timecodescale = .Some("500000")
+    assert flags_of(cmd).timestamp_scale == 0
+    cmd.timecodescale = .Some("1000000")
+    assert flags_of(cmd).timestamp_scale == 0
+    cmd.timecodescale = .Some("0x000000000007A120")
+    assert flags_of(cmd).timestamp_scale == 500000
+    cmd.timecodescale = .Some("0x0000000100000002")
+    assert flags_of(cmd).timestamp_scale == 4294967298i64
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-ts.mkv".clone()
+        let run_cmd = regression_cmd(src, dst.clone())
+        run_cmd.timecodescale = .Some("500000")
+        run_cmd.quiet = true
+        assert run(run_cmd)? == 0
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137743
+        assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+/// Cite: mkclean.c remux forces cluster position from the next main-track block
+/// before GenerateCueEntries prints Progress 2/3.
+test "remux matches C cue progress and ffmpeg bytes" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-remux.mkv".clone()
+        let cmd = regression_cmd(src, dst.clone())
+        cmd.remux = true
+        cmd.quiet = false
+        assert run(cmd)? == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Remuxing...\r\n")
+        assert err.contains("Reclustering...\r\n")
+        assert err.contains("Progress 2/3:   3%")
+        assert err.contains("Progress 2/3:  13%")
+        assert err.contains("Progress 2/3:  23%")
+        assert err.contains("Progress 2/3:  82%")
+        assert err.contains("Progress 2/3:  92%")
+        assert !err.contains("Progress 2/3:   4%")
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137743
+        assert sha256_hex(out) == "e7ca69dd09b6a9eac27d8fcd40c24e24e277926778f07a1829389eb0ffa21082"
+    }
+}
+
+/// Cite: mkclean.c ApplyBufferOption. A size inside 4..16384 does not change
+/// the cleaned bytes. Decimal `--timecodescale` stays on the source scale.
+test "read-buffer 64 keeps the regression bytes" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-rbuf.mkv".clone()
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--regression")
+        args.push("--quiet")
+        args.push("--read-buffer")
+        args.push("64")
+        args.push("--write-buffer=16384")
+        args.push(src)
+        args.push(dst.clone())
+        let code = dispatch(args)?
+        assert code == 0
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137743
+        assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+test "negative buffer size exits -8" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        std.sys.Fs.write("in.mkv", raw)?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--read-buffer")
+        args.push("-1")
+        args.push("in.mkv")
+        args.push("out.mkv")
+        let code = dispatch(args)?
+        assert code == 248
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == buffer_size_message("--read-buffer", "-1")
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+/// Cite: mkclean.c relacing. A laced A_AAC block that crosses the next cluster
+/// is split on frame duration (1024 samples). Vorbis durations stay deferred.
+test "remux splits laced aac and matches the mkvmerge bytes" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-mkvmerge-default.mkv")?
+        let dst = "/tmp/blood-issue37-remux-merge.mkv".clone()
+        let cmd = regression_cmd(src, dst.clone())
+        cmd.remux = true
+        cmd.quiet = true
+        assert run(cmd)? == 0
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 135998
+        assert sha256_hex(out) == "47e87226c3def43ec817c2378b8d5d197cde65c3caa9989a092790295bd9a810"
     }
 }
