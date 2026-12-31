@@ -2513,22 +2513,29 @@ fn same_path(a: str, b: str) -> bool {
     left == right
 }
 
-/// Hard links and relative aliases share dev+ino. A missing path is not the same file.
-/// An all-zero inode is not an identity (MemFs). Cite std.sys.Stat.file_id.
+/// File identity of the opened target. `Fs.stat` is lstat and does not follow a
+/// symlink; `open` does, and `stat_fd` is the fstat of that descriptor.
+/// A missing path is not the same file. An all-zero inode is not an identity
+/// (MemFs). Cite std.sys.Stat.file_id.
+fn opened_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    std.sys.Stat.file_id(st)
+}
+
 fn same_inode(a: str, b: str) -> bool needs { std.sys.Fs } {
-    let left = try {
-        std.sys.Fs.lstat(a)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    let right = try {
-        std.sys.Fs.lstat(b)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    if std.sys.Stat.file_id(left) is .Some(l) {
-        if std.sys.Stat.file_id(right) is .Some(r) {
-            return l == r
+    if opened_file_id(a) is .Some(left) {
+        if opened_file_id(b) is .Some(right) {
+            return left == right
         }
     }
     false
@@ -2542,6 +2549,152 @@ test "distinct mem paths are not the same inode" {
         std.sys.Fs.write("b.mkv", raw)?
         assert same_inode("a.mkv", "b.mkv") == false
         assert same_inode("missing.mkv", "a.mkv") == false
+    }
+}
+
+fn quiet_regression_flags() -> Phase1Flags {
+    Phase1Flags {
+        regression: true,
+        quiet: true,
+        live: false,
+        unsafe: false,
+        keep_cues: false,
+        remux_flag: false,
+        optimize: false,
+        optimize_video: true,
+        unoptimize: false,
+        comp_algo: 0 - 1,
+        doctype: 0,
+        timestamp_scale: 0,
+        alt_3d: false,
+        alt_track: 0 - 1,
+    }
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn corpus_rel() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidates: Vec<str> = []
+    candidates.push("test-corpus/test-ffmpeg-default.mkv")
+    candidates.push("../blood-mkclean/test-corpus/test-ffmpeg-default.mkv")
+    candidates.push("blood-mkclean/test-corpus/test-ffmpeg-default.mkv")
+    for p in candidates {
+        if std.sys.Fs.exists(p)? {
+            return p.clone()
+        }
+    }
+    ""
+}
+
+test "read buffer follows a symlink to the corpus" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rel = corpus_rel()?
+        assert rel.len() > 0
+        let corpus = std.sys.Fs.resolve(rel)?
+        let link = std.test.TempDir.join(tmp, "link.mkv")?
+        let out_link = std.test.TempDir.join(tmp, "out-link.mkv")?
+        let out_file = std.test.TempDir.join(tmp, "out-file.mkv")?
+        std.sys.Fs.symlink(corpus.clone(), link)?
+        let flags = quiet_regression_flags()
+        let code_file = run_remux_buffered(corpus, out_file, flags, 64, 0)?
+        let code_link = run_remux_buffered(link, out_link, flags, 64, 0)?
+        assert code_file == 0
+        assert code_link == 0
+        let file_bytes = std.sys.Fs.read(out_file)?
+        let link_bytes = std.sys.Fs.read(out_link)?
+        assert bytes_equal(file_bytes, link_bytes)
+    }
+}
+
+test "read buffer follows a chained symlink to the corpus" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rel = corpus_rel()?
+        assert rel.len() > 0
+        let corpus = std.sys.Fs.resolve(rel)?
+        let link1 = std.test.TempDir.join(tmp, "link1.mkv")?
+        let link2 = std.test.TempDir.join(tmp, "link2.mkv")?
+        let out_link = std.test.TempDir.join(tmp, "out-link.mkv")?
+        let out_file = std.test.TempDir.join(tmp, "out-file.mkv")?
+        std.sys.Fs.symlink(corpus.clone(), link1.clone())?
+        std.sys.Fs.symlink(link1, link2)?
+        let flags = quiet_regression_flags()
+        let code_file = run_remux_buffered(corpus, out_file, flags, 64, 0)?
+        let code_link = run_remux_buffered(link2, out_link, flags, 64, 0)?
+        assert code_file == 0
+        assert code_link == 0
+        let file_bytes = std.sys.Fs.read(out_file)?
+        let link_bytes = std.sys.Fs.read(out_link)?
+        assert bytes_equal(file_bytes, link_bytes)
+    }
+}
+
+test "symlink input targeting the destination is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rel = corpus_rel()?
+        assert rel.len() > 0
+        let src = std.test.TempDir.join(tmp, "src.mkv")?
+        let link = std.test.TempDir.join(tmp, "link.mkv")?
+        let original = std.sys.Fs.read(rel)?
+        std.sys.Fs.write(src.clone(), original.clone())?
+        std.sys.Fs.symlink(src.clone(), link)?
+        let code = run_remux_buffered(link, src.clone(), quiet_regression_flags(), 64, 0)?
+        assert code == -2
+        let after = std.sys.Fs.read(src)?
+        assert bytes_equal(original, after)
+    }
+}
+
+test "symlink output targeting the source is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rel = corpus_rel()?
+        assert rel.len() > 0
+        let src = std.test.TempDir.join(tmp, "src.mkv")?
+        let outlink = std.test.TempDir.join(tmp, "outlink.mkv")?
+        let original = std.sys.Fs.read(rel)?
+        std.sys.Fs.write(src.clone(), original.clone())?
+        std.sys.Fs.symlink(src.clone(), outlink)?
+        let code = run_remux_buffered(src.clone(), outlink, quiet_regression_flags(), 64, 0)?
+        assert code == -2
+        let after = std.sys.Fs.read(src)?
+        assert bytes_equal(original, after)
+    }
+}
+
+test "hard link destination is still refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rel = corpus_rel()?
+        assert rel.len() > 0
+        let src = std.test.TempDir.join(tmp, "src.mkv")?
+        let hard = std.test.TempDir.join(tmp, "hard.mkv")?
+        let original = std.sys.Fs.read(rel)?
+        std.sys.Fs.write(src.clone(), original.clone())?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src.clone()), std.path.OsPath.from_str(hard))?
+        let code = run_remux_buffered(src.clone(), hard, quiet_regression_flags(), 0, 0)?
+        assert code == -2
+        let after = std.sys.Fs.read(src)?
+        assert bytes_equal(original, after)
     }
 }
 
@@ -3714,44 +3867,56 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     RemuxOutput { code: 0, bytes: corec.stream.MemStream.into_bytes(move stream) }
 }
 
+fn push_part(mut out: Vec<u8>, part: [u8]) {
+    let i = 0u64
+    while i < part.len() {
+        out.push(part[i])
+        i = i + 1
+    }
+}
+
 /// Cite: mkclean.c ReadBufferKiB. kib <= 0 reads the file in one call.
+/// Open follows symlinks. Size the opened descriptor (not lstat of the link)
+/// and keep reading through EOF so a short read or a size change cannot truncate.
 fn read_buffered(path: str, kib: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     if kib <= 0 {
         return std.sys.Fs.read(path)?
     }
-    let size = std.sys.Fs.lstat(path)?.len
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
     let chunk = kib.to_u64() * 1024
     let out: Vec<u8> = []
     let at = 0u64
-    let failed = false
-    while at < size {
-        let n = chunk
-        if at + n > size {
-            n = size - at
+    loop {
+        let size = std.sys.Fs.size(fd)?
+        if at >= size {
+            break
         }
-        let part = try {
+        let n = if at + chunk > size { size - at } else { chunk }
+        let got = try {
             std.sys.Fs.read_exact_at(fd, at, n)?
         } catch {
             std.sys.IoError { .. } => {
-                failed = true
                 let empty: Vec<u8> = []
                 empty
             },
         }
-        if failed {
+        if got.len() == n {
+            push_part(mut out, got)
+            at = at + n
+            continue
+        }
+        let now = std.sys.Fs.size(fd)?
+        if at >= now {
             break
         }
-        let i = 0u64
-        while i < part.len() {
-            out.push(part[i])
-            i = i + 1
+        if now - at >= n {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, path)
         }
-        at = at + n
-    }
-    std.sys.Fs.close(move fd)?
-    if failed {
-        fail std.sys.io(std.sys.IoKind.UnexpectedEof, path)
+        let tail_n = now - at
+        let tail = std.sys.Fs.read_exact_at(fd, at, tail_n)?
+        push_part(mut out, tail)
+        at = at + tail.len()
     }
     out
 }
