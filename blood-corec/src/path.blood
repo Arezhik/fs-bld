@@ -52,6 +52,33 @@ fn rfind_sep_from(s: str, start: u64) -> Option<u64> {
     }
 }
 
+fn scheme_is_http(path: str) -> bool {
+    let at_opt = find_scheme(path)
+    if at_opt is .Some(at) {
+        let i = 0u64
+        loop {
+            if i >= at { break }
+            let c = path.byte(i)
+            if c != 32 && c != 9 && c != 13 && c != 10 { break }
+            i = i + 1
+        }
+        let scheme = slice_at(path, i, at)
+        return corec.text.tcsisame_ascii(scheme, "http")
+    }
+    false
+}
+
+fn strip_last_hash(rest: str) -> str {
+    let i = rest.len()
+    loop {
+        if i == 0 { return rest.clone() }
+        i = i - 1
+        if rest.byte(i) == 35 {
+            return slice_at(rest, 0, i)
+        }
+    }
+}
+
 fn rfind_dot(s: str) -> Option<u64> {
     if s.len() == 0 { return .None }
     let i = s.len()
@@ -83,6 +110,11 @@ pub fn split_path(path: str) -> SplitPathResult {
     } else {
         slice_at(path, body_start, path.len())
     }
+    // Cite: SplitPath. An http URL drops the last '#' in the file-name part
+    // before the extension split. Other paths keep '#'.
+    if scheme_is_http(path) {
+        rest = strip_last_hash(rest)
+    }
     let dot = rfind_dot(rest)
     if dot is .Some(d) {
         let name = slice_at(rest, 0, d)
@@ -104,9 +136,12 @@ fn push_delim(dir: str, delim: str) -> str {
 }
 
 /// Cite: corec AddPathDelimiter. POSIX appends '/'. Windows appends '\\' for a
-/// local path and '/' for a scheme:// URL. An empty dir stays empty.
+/// local path and '/' for a scheme:// URL. An empty path gets that delimiter.
 pub fn add_path_delimiter_for_os(dir: str, is_windows: bool) -> str {
-    if dir.len() == 0 { return "" }
+    if dir.len() == 0 {
+        if is_windows { return "\\" }
+        return "/"
+    }
     let last = dir.byte(dir.len() - 1)
     let url = find_scheme(dir) is .Some(_)
     if is_windows {
@@ -189,22 +224,53 @@ test "split_path matches SplitPath vectors" {
     assert m.dir == ""
     assert m.name == ""
     assert m.ext == ""
+    // Cite: SplitPath strips the last '#' only for an http URL, then splits ext.
+    let frag = split_path("http://host/dir/file.mkv#frag")
+    assert frag.dir == "http://host/dir"
+    assert frag.name == "file"
+    assert frag.ext == "mkv"
+    let frag_case = split_path("HTTP://host/dir/my.file.mkv#a#b")
+    assert frag_case.dir == "HTTP://host/dir"
+    assert frag_case.name == "my.file"
+    assert frag_case.ext == "mkv#a"
+    let keep_hash = split_path("dir/file.mkv#frag")
+    assert keep_hash.name == "file"
+    assert keep_hash.ext == "mkv#frag"
+    let https = split_path("https://host/dir/file.mkv#frag")
+    assert https.name == "file"
+    assert https.ext == "mkv#frag"
 }
 
 test "delimiter and mkclean default output path" {
-    assert add_path_delimiter("") == ""
-    assert add_path_delimiter("dir") == "dir/"
-    assert add_path_delimiter("dir/") == "dir/"
-    // POSIX AddPathDelimiter only treats '/' as a delimiter. A trailing '\' gains '/'.
-    assert add_path_delimiter("dir\\") == "dir\\/"
-    assert mkclean_default_output_path("dir/file.mkv") == "dir/clean.file.mkv"
-    assert mkclean_default_output_path("file.mkv") == "clean.file.mkv"
-    assert mkclean_default_output_path("dir/noext") == "dir/clean.noext"
-    assert mkclean_default_output_path("noext") == "clean.noext"
-    assert mkclean_default_output_path("dir/sub/my.movie.mkv") == "dir/sub/clean.my.movie.mkv"
-    assert mkclean_default_output_path("dir\\file.mkv") == "dir/clean.file.mkv"
-    assert mkclean_default_output_path("./file.mkv") == "./clean.file.mkv"
-    assert mkclean_default_output_path("/file.mkv") == "/clean.file.mkv"
+    let win = std.os.windows()
+    if win {
+        assert add_path_delimiter("") == "\\"
+        assert add_path_delimiter("dir") == "dir\\"
+        assert add_path_delimiter("dir/") == "dir/\\"
+        assert add_path_delimiter("dir\\") == "dir\\"
+        assert mkclean_default_output_path("dir/file.mkv") == "dir\\clean.file.mkv"
+        assert mkclean_default_output_path("file.mkv") == "clean.file.mkv"
+        assert mkclean_default_output_path("dir/noext") == "dir\\clean.noext"
+        assert mkclean_default_output_path("noext") == "clean.noext"
+        assert mkclean_default_output_path("dir/sub/my.movie.mkv") == "dir/sub\\clean.my.movie.mkv"
+        assert mkclean_default_output_path("dir\\file.mkv") == "dir\\clean.file.mkv"
+        assert mkclean_default_output_path("./file.mkv") == ".\\clean.file.mkv"
+        assert mkclean_default_output_path("/file.mkv") == "/\\clean.file.mkv"
+    } else {
+        assert add_path_delimiter("") == "/"
+        assert add_path_delimiter("dir") == "dir/"
+        assert add_path_delimiter("dir/") == "dir/"
+        // POSIX AddPathDelimiter only treats '/' as a delimiter. A trailing '\' gains '/'.
+        assert add_path_delimiter("dir\\") == "dir\\/"
+        assert mkclean_default_output_path("dir/file.mkv") == "dir/clean.file.mkv"
+        assert mkclean_default_output_path("file.mkv") == "clean.file.mkv"
+        assert mkclean_default_output_path("dir/noext") == "dir/clean.noext"
+        assert mkclean_default_output_path("noext") == "clean.noext"
+        assert mkclean_default_output_path("dir/sub/my.movie.mkv") == "dir/sub/clean.my.movie.mkv"
+        assert mkclean_default_output_path("dir\\file.mkv") == "dir/clean.file.mkv"
+        assert mkclean_default_output_path("./file.mkv") == "./clean.file.mkv"
+        assert mkclean_default_output_path("/file.mkv") == "/clean.file.mkv"
+    }
 }
 
 test "root preservation and platform path delimiters" {
@@ -216,7 +282,8 @@ test "root preservation and platform path delimiters" {
     assert drive.dir == "C:"
     assert drive.name == "file"
     assert drive.ext == "mkv"
-    assert add_path_delimiter_for_os("", false) == ""
+    assert add_path_delimiter_for_os("", false) == "/"
+    assert add_path_delimiter_for_os("", true) == "\\"
     assert add_path_delimiter_for_os("dir", false) == "dir/"
     assert add_path_delimiter_for_os("dir/", false) == "dir/"
     assert add_path_delimiter_for_os("dir\\", false) == "dir\\/"

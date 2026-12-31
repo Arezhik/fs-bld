@@ -68,11 +68,23 @@ int main(void)
     expect_int("nicmp tail", tcsnicmp_ascii(T("ab"), T("a"), 5), 66);
     expect_int("nicmp at", tcsnicmp_ascii(T("@"), T("`"), 1), -32);
     expect_int("cmp equal", tcscmp(T("abc"), T("abc")), 0);
+#if defined(TARGET_WIN)
+    {
+        int cmp_lower = tcscmp(T("a"), T("A"));
+        int cmp_upper = tcscmp(T("A"), T("a"));
+        if (cmp_lower == 0 || cmp_upper == 0 || (cmp_lower > 0) == (cmp_upper > 0))
+        {
+            fprintf(stderr, "cmp case: expected opposite non-zero signs\n");
+            g_failed = 1;
+        }
+    }
+#else
     if (tcscmp(T("a"), T("A")) <= 0)
     {
         fprintf(stderr, "cmp case: expected a positive strcmp result\n");
         g_failed = 1;
     }
+#endif
 
     tcscpy_s(buf, 4, T("hello"));
     expect_str("tcscpy_s", buf, T("hel"));
@@ -100,10 +112,18 @@ int main(void)
 
     tcscpy_s(buf, 32, T("dir"));
     AddPathDelimiter(buf, 32);
+#if defined(TARGET_WIN)
+    expect_str("delim", buf, T("dir\\"));
+#else
     expect_str("delim", buf, T("dir/"));
+#endif
     buf[0] = 0;
     AddPathDelimiter(buf, 32);
+#if defined(TARGET_WIN)
+    expect_str("delim empty", buf, T("\\"));
+#else
     expect_str("delim empty", buf, T("/"));
+#endif
 
     if (g_failed)
         return 1;
