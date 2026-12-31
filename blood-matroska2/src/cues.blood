@@ -421,6 +421,45 @@ test "v2 omits relative position and duration and v4 writes them" {
     assert hex_has(v4, "b28104")
 }
 
+fn add_track_position(mut doc: ebml2.element.Document, cue: corec.node.NodeId, track: u64, cluster_pos: u64) {
+    let positions = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_TRACK_POSITIONS_ID, ebml2.context.KIND_MASTER)
+    let _ = ebml2.element.append_child(mut doc, cue, positions)
+    let track_id = ensure_child(mut doc, positions, matroska2.schema.CUE_TRACK_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, track_id, track)
+    let cluster = ensure_child(mut doc, positions, matroska2.schema.CUE_CLUSTER_POSITION_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, cluster, cluster_pos)
+}
+
+fn track_position_count(doc: ebml2.element.Document, cue: corec.node.NodeId) -> u64 {
+    let n = 0u64
+    let cur = ebml2.element.first_child(doc, cue)
+    while cur is .Some(id) {
+        if ebml2.element.Document.body(doc, id).ebml_id == matroska2.schema.CUE_TRACK_POSITIONS_ID {
+            n = n + 1
+        }
+        cur = ebml2.element.next_sibling(doc, id)
+    }
+    n
+}
+
+/// Cite: MATROSKA_CuePointUpdate erases every CueTrackPositions and writes one.
+test "cue point update drops extra track positions" {
+    let doc = ebml2.element.Document.new()
+    let cue = ebml2.element.Document.create(mut doc, matroska2.schema.CUE_POINT_ID, ebml2.context.KIND_MASTER)
+    let time = ensure_child(mut doc, cue, matroska2.schema.CUE_TIME_ID, ebml2.context.KIND_UINT)
+    write_uint(mut doc, time, 100)
+    add_track_position(mut doc, cue, 1, 9999)
+    add_track_position(mut doc, cue, 2, 8888)
+    assert track_position_count(doc, cue) == 2
+    let _ = cue_point_update(mut doc, cue, simple_cue(100, 1, 348), matroska2.schema.PROFILE_MATROSKA_V2)
+    assert track_position_count(doc, cue) == 1
+    assert cue_track_num(doc, cue) == 1
+    assert cue_pos_in_segment(doc, cue) == 348
+    let hex = hex_of(render_bytes(mut doc, cue)?)
+    assert hex_has(hex, "270f") == false
+    assert hex_has(hex, "22b8") == false
+}
+
 test "cues sort by scaled time then track and the start cue is the last one at or before the target" {
     let doc = ebml2.element.Document.new()
     let cues = ebml2.element.Document.create(mut doc, matroska2.schema.CUES_ID, ebml2.context.KIND_MASTER)
