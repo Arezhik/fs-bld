@@ -581,3 +581,110 @@ test "default output name is removed when the head is invalid" {
         assert default_dst("clip.mkv") == "clean.clip.mkv"
     }
 }
+
+fn corpus_src(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidates: Vec<str> = []
+    let here = "test-corpus/".clone()
+    here.push(name.clone())
+    candidates.push(here)
+    let nested = "blood-mkclean/test-corpus/".clone()
+    nested.push(name.clone())
+    candidates.push(nested)
+    let parent = "../blood-mkclean/test-corpus/".clone()
+    parent.push(name)
+    candidates.push(parent)
+    for path in candidates {
+        if std.sys.Fs.exists(path.clone())? {
+            return path.clone()
+        }
+    }
+    "test-corpus/missing.mkv"
+}
+
+fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+fn regression_cmd(src: str, dst: str) -> Mkclean {
+    let cmd = quiet_cmd(src, dst)
+    cmd.regression = true
+    cmd
+}
+
+/// Cite: mkclean.c OptimizeCues with ReLink, SetClusterPrevSize, and WriteJunk.
+/// On the ffmpeg fixture, --keep-cues rewrites the same bytes as --regression
+/// and does not print "Generating Cues from scratch". --unsafe drops CRC-32 and
+/// PrevSize. --live writes 134 0x0A bytes, an infinite segment, and no cues.
+test "keep-cues reuses source cues and matches the C regression bytes" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-keep.mkv".clone()
+        let cmd = regression_cmd(src, dst.clone())
+        cmd.keep_cues = true
+        cmd.quiet = false
+        assert run(cmd)? == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("CueRelativePosition element at ")
+        assert !err.contains("Generating Cues from scratch")
+        assert err.contains("Progress 2/3:")
+        assert err.contains("Progress 11/3:")
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137743
+        assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+test "unsafe omits crc and prevsize and matches C mkclean" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-unsafe.mkv".clone()
+        let cmd = regression_cmd(src, dst.clone())
+        cmd.unsafe = true
+        cmd.quiet = false
+        assert run(cmd)? == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Progress 1/4:")
+        assert err.contains("Progress 4/4: 100%")
+        assert err.contains("Generating Cues from scratch")
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137629
+        assert sha256_hex(out) == "9bef0ae5167ff25598a441a435907f9f2a4705e2c95a07d9cee212bf0c77794d"
+    }
+}
+
+test "live writes junk, drops cues, and matches C mkclean" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-live.mkv".clone()
+        let cmd = regression_cmd(src, dst.clone())
+        cmd.live = true
+        cmd.quiet = false
+        assert run(cmd)? == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Progress 1/2:")
+        assert err.contains("Progress 2/2: 100%")
+        assert !err.contains("Generating Cues from scratch")
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137266
+        assert sha256_hex(out) == "2007ace0042e6b3c2cbd367a5d61092ae2c4ba8aa5e157d5c04576091a901937"
+        let junk = 0u64
+        let i = 0u64
+        while i + 134 <= out.len() {
+            let all_nl = true
+            let j = 0u64
+            while j < 134 {
+                if out[i + j] != 0x0Au8 {
+                    all_nl = false
+                    break
+                }
+                j = j + 1
+            }
+            if all_nl {
+                junk = junk + 1
+                break
+            }
+            i = i + 1
+        }
+        assert junk == 1
+    }
+}
