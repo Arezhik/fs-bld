@@ -440,6 +440,116 @@ fn missing_mandatory(doc: ebml2.element.Document, id: corec.node.NodeId, reg: eb
     false
 }
 
+/// Mandatory elements AddMandatory will not invent: not unique, and no default.
+/// Cite: EBML_MasterCheckMandatory with bWithDefault 0, after EBML_MasterAddMandatory.
+fn missing_unfilled(doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) -> bool {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind != ebml2.context.KIND_MASTER {
+        return false
+    }
+    for sem in ebml2.context.Registry.children_of(reg, body.ebml_id) {
+        if !sem.mandatory || sem.unique {
+            continue
+        }
+        if ebml2.context.semantic_disabled(sem, profile) {
+            continue
+        }
+        if has_schema_default(sem.id, sem.kind) {
+            continue
+        }
+        if find_id(doc, id, sem.id) is .None {
+            return true
+        }
+    }
+    false
+}
+
+fn child_is_live(doc: ebml2.element.Document, child: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) -> bool {
+    let body = ebml2.element.Document.body(doc, child)
+    if body.kind == ebml2.context.KIND_VOID || body.ebml_id == ebml2.context.EBML_VOID_ID || body.kind == ebml2.context.KIND_DUMMY || body.ebml_id == ebml2.context.EBML_CRC_ID || body.kind == ebml2.context.KIND_CRC {
+        return false
+    }
+    if body.kind == ebml2.context.KIND_MASTER && master_removed(doc, child, reg, profile) {
+        return false
+    }
+    true
+}
+
+fn has_live_id(doc: ebml2.element.Document, parent: corec.node.NodeId, eid: u32, reg: ebml2.context.Registry, profile: u32) -> bool {
+    for child in kids(doc, parent) {
+        if ebml2.element.Document.body(doc, child).ebml_id == eid && child_is_live(doc, child, reg, profile) {
+            return true
+        }
+    }
+    false
+}
+
+/// Same rule as `missing_mandatory`, ignoring children ReduceSize would already have deleted.
+fn missing_live_mandatory(doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) -> bool {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind != ebml2.context.KIND_MASTER {
+        return false
+    }
+    for sem in ebml2.context.Registry.children_of(reg, body.ebml_id) {
+        if !sem.mandatory {
+            continue
+        }
+        if ebml2.context.semantic_disabled(sem, profile) {
+            continue
+        }
+        if has_schema_default(sem.id, sem.kind) {
+            continue
+        }
+        if !has_live_id(doc, id, sem.id, reg, profile) {
+            return true
+        }
+    }
+    false
+}
+
+/// Cite: ReduceSize deletes a master with no remaining children that still misses a mandatory element.
+fn master_removed(doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) -> bool {
+    let body = ebml2.element.Document.body(doc, id)
+    if body.kind != ebml2.context.KIND_MASTER {
+        return false
+    }
+    let remain = 0u64
+    for child in kids(doc, id) {
+        if child_is_live(doc, child, reg, profile) {
+            remain = remain + 1
+        }
+    }
+    remain == 0 && missing_live_mandatory(doc, id, reg, profile)
+}
+
+fn section_still_invalid(doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32) -> bool {
+    if master_removed(doc, id, reg, profile) || missing_unfilled(doc, id, reg, profile) {
+        return true
+    }
+    for child in kids(doc, id) {
+        let body = ebml2.element.Document.body(doc, child)
+        if body.kind == ebml2.context.KIND_MASTER && child_is_live(doc, child, reg, profile) && section_still_invalid(doc, child, reg, profile) {
+            return true
+        }
+    }
+    false
+}
+
+/// Drop a level-1 section C would skip after CheckMandatory. The caller clears the Option.
+fn drop_broken_section(mut doc: ebml2.element.Document, id: corec.node.NodeId, reg: ebml2.context.Registry, profile: u32, quiet: bool, label: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !section_still_invalid(doc, id, reg, profile) {
+        return false
+    }
+    if !quiet {
+        let msg = "The ".clone()
+        msg.push(label)
+        msg.push(" section is missing mandatory elements, skipping\r\n")
+        write_err(msg)?
+    }
+    delete_node(mut doc, id)
+    true
+}
+
 fn element_name(eid: u32) -> str {
     let cat = matroska2.schema.Catalog.new()
     matroska2.schema.Catalog.name_of(cat, eid)
@@ -2281,6 +2391,28 @@ struct CueRef {
     cluster_index: u64,
 }
 
+/// Presentation time captured before the cluster timestamp is quantized.
+/// Cite: MATROSKA_BlockTimestamp cache used by MATROSKA_CuePointUpdate.
+struct CueStamp {
+    block: corec.node.NodeId,
+    abs_ns: i64,
+}
+
+fn same_id(a: corec.node.NodeId, b: corec.node.NodeId) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+fn stamped_block_ns(stamps: Vec<CueStamp>, block: corec.node.NodeId, raw: i64, local: i64, stored_scale: i64) -> i64 {
+    let i = 0u64
+    while i < stamps.len() {
+        if same_id(stamps[i].block, block) {
+            return stamps[i].abs_ns
+        }
+        i = i + 1
+    }
+    (raw + local) * stored_scale
+}
+
 fn block_is_key(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bool, group: corec.node.NodeId) -> bool {
     if !is_simple {
         if find_id(doc, group, matroska2.schema.REFERENCE_BLOCK_ID) is .Some(_) {
@@ -2316,7 +2448,7 @@ fn block_track(doc: ebml2.element.Document, id: corec.node.NodeId, is_simple: bo
     parsed.track_number
 }
 
-fn generate_cues(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, stored_scale: i64, write_scale: i64, total_size: i64, phase: i32, phases: i32, quiet: bool) -> Vec<CueRef> needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn generate_cues(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, stored_scale: i64, write_scale: i64, total_size: i64, phase: i32, phases: i32, quiet: bool, stamps: Vec<CueStamp>) -> Vec<CueRef> needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out: Vec<CueRef> = []
     let main = main_track_number(doc, tracks)
     if main is .None {
@@ -2353,9 +2485,9 @@ fn generate_cues(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
                 continue
             }
             let local = block_local_ts(doc, block_id, is_simple)
-            // Cluster and block integers stay in `stored_scale`. CueTime is written
-            // in the destination TimestampScale. Cite: Scale64(BlockTimestamp, 1, write).
-            let block_ns = (raw.to_i64() + local) * stored_scale
+            // Remux cues use the pre-quantized presentation time. Cite: Scale64(BlockTimestamp, 1, write).
+            // A rebuilt cluster timestamp can truncate a tick below that instant.
+            let block_ns = stamped_block_ns(stamps.clone(), block_id, raw.to_i64(), local, stored_scale)
             if prev != INVALID_TS && block_ns - prev < CUE_GAP_NS {
                 break
             }
@@ -3400,6 +3532,7 @@ struct BlockRef {
 struct RemuxResult {
     code: i32,
     clusters: Vec<corec.node.NodeId>,
+    stamps: Vec<CueStamp>,
 }
 
 fn timestamp_byte_off(bytes: [u8]) -> u64 {
@@ -3636,7 +3769,7 @@ fn loaded_simple(doc: ebml2.element.Document, item: BlockRef) -> Option<matroska
 }
 
 /// Write frames `[from, to)` as a new SimpleBlock. Cite: BlockAppendFrame + RenderBlockData.
-fn place_aac_slice(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, item: BlockRef, from: u64, to: u64, cluster_ns: i64, write_scale: i64, dur: i64) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn place_aac_slice(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, item: BlockRef, from: u64, to: u64, cluster_ns: i64, write_scale: i64, dur: i64, mut stamps: Vec<CueStamp>) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let parsed = loaded_simple(doc, item.clone())
     if parsed is .None {
         write_err("Impossible to remux, error appending a block\r\n")?
@@ -3713,10 +3846,11 @@ fn place_aac_slice(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, 
         write_err("Impossible to remux, error appending a block\r\n")?
         return -46
     }
+    stamps.push(CueStamp { block: id, abs_ns: item.abs_ns + dur * from.to_i64() })
     0
 }
 
-fn place_remux_block(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, item: BlockRef, cluster_ns: i64, write_scale: i64) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn place_remux_block(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, item: BlockRef, cluster_ns: i64, write_scale: i64, mut stamps: Vec<CueStamp>) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let local = matroska2.block.scale64(item.abs_ns - cluster_ns, 1, write_scale)
     if !patch_block_timestamp(mut doc, item.block, local) {
         write_err("Impossible to remux, the TimestampScale may be too low, try --timecodescale 1000000\r\n")?
@@ -3727,6 +3861,7 @@ fn place_remux_block(mut doc: ebml2.element.Document, cluster: corec.node.NodeId
         write_err("Impossible to remux, error appending a block\r\n")?
         return -46
     }
+    stamps.push(CueStamp { block: item.block, abs_ns: item.abs_ns })
     let pos = ebml2.element.element_position(doc, item.block)
     if pos != corec.error.INVALID_FILEPOS && ebml2.element.element_position(doc, cluster) == corec.error.INVALID_FILEPOS {
         ebml2.element.force_position(mut doc, cluster, pos, pos, pos)
@@ -3796,7 +3931,7 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
         if main is .None {
             write_err("Could not find an audio or video track to use as main track")?
             write_err("Impossible to remux without a proper track to use\r\n")?
-            return RemuxResult { code: 1, clusters: clusters.clone() }
+            return RemuxResult { code: 1, clusters: clusters.clone(), stamps: [] }
         }
         let order = track_order_of(doc, tracks)
         let removed = false
@@ -3821,11 +3956,11 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
     if main_now is .None {
         write_err("Could not find an audio or video track to use as main track")?
         write_err("Impossible to remux without a proper track to use\r\n")?
-        return RemuxResult { code: 1, clusters: clusters.clone() }
+        return RemuxResult { code: 1, clusters: clusters.clone(), stamps: [] }
     }
     let main_num = match main_now {
         .Some(n) => n,
-        .None => return RemuxResult { code: 1, clusters: clusters.clone() },
+        .None => return RemuxResult { code: 1, clusters: clusters.clone(), stamps: [] },
     }
     let order = track_order_of(doc, tracks)
     let timed = all.clone()
@@ -3844,7 +3979,7 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
         msg.push(u64_dec(main_num))
         msg.push("\r\n")
         write_err(msg)?
-        return RemuxResult { code: 1, clusters: clusters.clone() }
+        return RemuxResult { code: 1, clusters: clusters.clone(), stamps: [] }
     }
     let bounds = thin_key_times(keys)
     if !quiet {
@@ -3869,6 +4004,7 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
         ci = ci + 1
     }
     let made: Vec<corec.node.NodeId> = []
+    let stamps: Vec<CueStamp> = []
     let last_main_pos = corec.error.INVALID_FILEPOS
     let bi = 0u64
     while bi < bounds.len() {
@@ -3929,9 +4065,9 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
                         if take == item.frame_start {
                             break
                         }
-                        let placed = place_aac_slice(mut doc, cluster, item.clone(), item.frame_start, take, cluster_ns, write_scale, dur)?
+                        let placed = place_aac_slice(mut doc, cluster, item.clone(), item.frame_start, take, cluster_ns, write_scale, dur, mut stamps)?
                         if placed != 0 {
-                            return RemuxResult { code: placed, clusters: made }
+                            return RemuxResult { code: placed, clusters: made, stamps: stamps.clone() }
                         }
                         if take == item.frames {
                             cursor[tr] = cursor[tr] + 1
@@ -3944,9 +4080,9 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
                     } else if crossing {
                         break
                     } else {
-                        let placed = place_remux_block(mut doc, cluster, item.clone(), cluster_ns, write_scale)?
+                        let placed = place_remux_block(mut doc, cluster, item.clone(), cluster_ns, write_scale, mut stamps)?
                         if placed != 0 {
-                            return RemuxResult { code: placed, clusters: made }
+                            return RemuxResult { code: placed, clusters: made, stamps: stamps.clone() }
                         }
                         cursor[tr] = cursor[tr] + 1
                         if tr == main_num {
@@ -3967,7 +4103,7 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
     for old in clusters {
         delete_node(mut doc, old)
     }
-    RemuxResult { code: 0, clusters: made }
+    RemuxResult { code: 0, clusters: made, stamps: stamps }
 }
 
 fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
@@ -4253,16 +4389,29 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     // Cite mkclean.c ~2218: new writing-app length minus the old length, plus 2.
     let app_extra = new_writing.len().to_i64() - old_writing.len().to_i64() + 2
     apply_info_apps(mut doc, info_id, flags)?
-    if tags is .Some(id) && !flags.unsafe {
-        let _ = ebml2.master.use_checksum(mut doc, id, true)
+    if tags is .Some(id) {
+        if drop_broken_section(mut doc, id, reg, profile, flags.quiet, "Tags")? {
+            tags = .None
+        } else if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, id, true)
+        }
     }
-    if chapters is .Some(id) && !flags.unsafe {
-        let _ = ebml2.master.use_checksum(mut doc, id, true)
+    if chapters is .Some(id) {
+        if drop_broken_section(mut doc, id, reg, profile, flags.quiet, "Chapters")? {
+            chapters = .None
+        } else if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, id, true)
+        }
     }
-    if attachments is .Some(id) && !flags.unsafe {
-        let _ = ebml2.master.use_checksum(mut doc, id, true)
+    if attachments is .Some(id) {
+        if drop_broken_section(mut doc, id, reg, profile, flags.quiet, "Attachments")? {
+            attachments = .None
+        } else if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, id, true)
+        }
     }
     let laced: Vec<bool> = []
+    let cue_stamps: Vec<CueStamp> = []
     if tracks is .Some(track_id) {
         let simple = reject_simple_blocks(doc, clusters.clone(), profile)?
         if simple != 0 {
@@ -4283,6 +4432,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
                 return RemuxOutput { code: rebuilt.code, bytes: [] }
             }
             clusters = rebuilt.clusters
+            cue_stamps = rebuilt.stamps.clone()
             if source_cues is .Some(id) {
                 delete_node(mut doc, id)
                 source_cues = .None
@@ -4346,7 +4496,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
             ebml2.element.force_position(mut doc, clusters[0], saved_el, saved_sz, saved_end)
         } else if tracks is .Some(track_id) {
             let cue_stored = if flags.remux_flag { scale } else { old_scale }
-            cue_refs = generate_cues(mut doc, clusters.clone(), track_id, cue_stored.to_i64(), scale.to_i64(), total_size, 2, phases, flags.quiet)?
+            cue_refs = generate_cues(mut doc, clusters.clone(), track_id, cue_stored.to_i64(), scale.to_i64(), total_size, 2, phases, flags.quiet, cue_stamps.clone())?
         }
     }
     let cues_id = cues_master(doc, cue_refs.clone())
@@ -5431,5 +5581,145 @@ test "an unmatched old stereo eye warns with the missing side" {
         assert err.contains("  turning left eye to mono\r\n")
         assert err.contains("  could not find the matching right track!\r\n")
         assert !bytes_has(out.bytes, [0x56u8, 0x5Fu8, 0x43u8, 0x4Fu8, 0x4Du8, 0x42u8, 0x49u8, 0x4Eu8, 0x45u8, 0x44u8])
+    }
+}
+
+fn ebml_read_version_3() -> Vec<u8> {
+    hex_bytes("1a45dfa39742f781034282886d6174726f736b614287810242858102")
+}
+
+fn video_box_16() -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_all(mut body, wrap_el([0xB0u8], move uint_payload(16)))
+    push_all(mut body, wrap_el([0xBAu8], move uint_payload(16)))
+    wrap_el([0xE0u8], move body)
+}
+
+fn timed_simple(track: u64, local: i64, key: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push((0x80u64 + track).to_u8())
+    let bits = if local < 0 { local + 65536 } else { local }
+    body.push((bits / 256).to_u8())
+    body.push((bits % 256).to_u8())
+    if key {
+        body.push(0x80u8)
+    } else {
+        body.push(0x00u8)
+    }
+    body.push(0x11u8)
+    wrap_el([0xA3u8], move body)
+}
+
+/// One cluster whose keyframe at 10010 ms is stored ahead of a 10008 ms frame.
+/// Remux keeps that presentation time for CueTime and truncates the cluster.
+fn bframe_cue_mkv() -> Vec<u8> {
+    let cluster: Vec<u8> = []
+    push_all(mut cluster, wrap_el([0xE7u8], move uint_payload(0)))
+    push_all(mut cluster, timed_simple(1, 0, true))
+    push_all(mut cluster, timed_simple(1, 10009, false))
+    push_all(mut cluster, timed_simple(1, 10010, true))
+    push_all(mut cluster, timed_simple(1, 10008, false))
+    push_all(mut cluster, timed_simple(1, 20020, true))
+    let wrapped = wrap_el([0x1Fu8, 0x43u8, 0xB6u8, 0x75u8], move cluster)
+    let entries = track_shell(1, 1, 1, "565f554e434f4d50524553534544", move video_box_16())
+    mkv_with(move entries, move wrapped)
+}
+
+fn level1_file(move extra: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_all(mut body, info_lavf())
+    let entries = track_shell(1, 1, 1, "565f554e434f4d50524553534544", move video_box_16())
+    push_all(mut body, wrap_el([0x16u8, 0x54u8, 0xAEu8, 0x6Bu8], move entries))
+    push_all(mut body, extra)
+    push_all(mut body, cluster_with_ts(0))
+    push_all(mut body, cluster_with_ts(2000))
+    let file: Vec<u8> = []
+    push_all(mut file, ebml_head_v2())
+    push_all(mut file, wrap_el([0x18u8, 0x53u8, 0x80u8, 0x67u8], move body))
+    file
+}
+
+fn broken_chapters() -> Vec<u8> {
+    let edition = wrap_el([0x45u8, 0xB9u8], move hex_bytes(""))
+    wrap_el([0x10u8, 0x43u8, 0xA7u8, 0x70u8], move edition)
+}
+
+fn broken_attachments() -> Vec<u8> {
+    let attached = wrap_el([0x61u8, 0xA7u8], move hex_bytes(""))
+    wrap_el([0x19u8, 0x41u8, 0xA4u8, 0x69u8], move attached)
+}
+
+fn broken_tags() -> Vec<u8> {
+    let tag = wrap_el([0x73u8, 0x73u8], move hex_bytes(""))
+    wrap_el([0x12u8, 0x54u8, 0xC3u8, 0x67u8], move tag)
+}
+
+test "ebml read version 3 is not supported" {
+    provide { std.sys.Stdio.Capture } {
+        let out = transform(ebml_read_version_3(), "out.mkv", edge_flags(false))?
+        assert out.code == -5
+        assert fold_exit(out.code) == 251
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("EBML Read version 3 not supported\r\n")
+    }
+}
+
+test "edition entry without chapter atom drops chapters" {
+    provide { std.sys.Stdio.Capture } {
+        let out = transform(level1_file(move broken_chapters()), "out.mkv", edge_flags(false))?
+        assert out.code == 0
+        assert segment_size_matches_file(out.bytes)
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("The Chapters section is missing mandatory elements, skipping\r\n")
+        let chapters_id: [u8] = [0x10u8, 0x43u8, 0xA7u8, 0x70u8]
+        assert !bytes_has(out.bytes, chapters_id)
+    }
+}
+
+test "quiet mode still drops a chapters section that misses chapter atom" {
+    provide { std.sys.Stdio.Capture } {
+        let out = transform(level1_file(move broken_chapters()), "out.mkv", edge_flags(true))?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("The Chapters section is missing mandatory elements, skipping\r\n")
+        let chapters_id: [u8] = [0x10u8, 0x43u8, 0xA7u8, 0x70u8]
+        assert !bytes_has(out.bytes, chapters_id)
+    }
+}
+
+test "attached file without a name drops attachments" {
+    provide { std.sys.Stdio.Capture } {
+        let out = transform(level1_file(move broken_attachments()), "out.mkv", edge_flags(false))?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("The Attachments section is missing mandatory elements, skipping\r\n")
+        let attachments_id: [u8] = [0x19u8, 0x41u8, 0xA4u8, 0x69u8]
+        assert !bytes_has(out.bytes, attachments_id)
+    }
+}
+
+test "tag without a simple tag drops tags" {
+    provide { std.sys.Stdio.Capture } {
+        let out = transform(level1_file(move broken_tags()), "out.mkv", edge_flags(false))?
+        assert out.code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("The Tags section is missing mandatory elements, skipping\r\n")
+        let tags_id: [u8] = [0x12u8, 0x54u8, 0xC3u8, 0x67u8]
+        assert !bytes_has(out.bytes, tags_id)
+    }
+}
+
+test "remux cue time keeps the presentation timestamp" {
+    provide { std.sys.Stdio.Capture } {
+        let flags = edge_flags(true)
+        flags.remux_flag = true
+        let out = transform(bframe_cue_mkv(), "out.mkv", flags)?
+        assert out.code == 0
+        assert segment_size_matches_file(out.bytes)
+        // Cluster timestamp truncates to 10009. CueTime stays at 10010 ms.
+        let cue_10010: [u8] = [0xB3u8, 0x82u8, 0x27u8, 0x1Au8]
+        let cue_10009: [u8] = [0xB3u8, 0x82u8, 0x27u8, 0x19u8]
+        assert bytes_has(out.bytes, cue_10010)
+        assert !bytes_has(out.bytes, cue_10009)
     }
 }
