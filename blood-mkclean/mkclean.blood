@@ -811,16 +811,32 @@ fn quiet_cmd(src: str, dst: str) -> Mkclean {
     cmd
 }
 
+/// Host separator for the default-dst cases. Windows keeps the source directory
+/// and joins it with '\\'. This does not call the function under test.
+fn expect_host_dst(dir: str, file: str) -> str {
+    if dir.len() == 0 {
+        return file.clone()
+    }
+    let out = dir.clone()
+    if std.os.windows() {
+        out.push("\\")
+    } else {
+        out.push("/")
+    }
+    out.push(file)
+    out
+}
+
 test "default dst keeps the source directory" {
-    assert default_dst("dir/file.mkv") == "dir/clean.file.mkv"
-    assert default_dst("file.mkv") == "clean.file.mkv"
-    assert default_dst("dir.with.dots/noext") == "dir.with.dots/clean.noext"
-    assert default_dst("a.b.c.mkv") == "clean.a.b.c.mkv"
-    assert default_dst(".hidden.mkv") == "clean..hidden.mkv"
-    assert default_dst("comma, name.mkv") == "clean.comma, name.mkv"
-    assert default_dst("Café – 日本語 clip.mkv") == "clean.Café – 日本語 clip.mkv"
-    assert default_dst("dir.with.dots/Café – 日本語 clip.mkv") == "dir.with.dots/clean.Café – 日本語 clip.mkv"
-    assert default_dst("spaced dir/comma, name.mkv") == "spaced dir/clean.comma, name.mkv"
+    assert default_dst("dir/file.mkv") == expect_host_dst("dir", "clean.file.mkv")
+    assert default_dst("file.mkv") == expect_host_dst("", "clean.file.mkv")
+    assert default_dst("dir.with.dots/noext") == expect_host_dst("dir.with.dots", "clean.noext")
+    assert default_dst("a.b.c.mkv") == expect_host_dst("", "clean.a.b.c.mkv")
+    assert default_dst(".hidden.mkv") == expect_host_dst("", "clean..hidden.mkv")
+    assert default_dst("comma, name.mkv") == expect_host_dst("", "clean.comma, name.mkv")
+    assert default_dst("Café – 日本語 clip.mkv") == expect_host_dst("", "clean.Café – 日本語 clip.mkv")
+    assert default_dst("dir.with.dots/Café – 日本語 clip.mkv") == expect_host_dst("dir.with.dots", "clean.Café – 日本語 clip.mkv")
+    assert default_dst("spaced dir/comma, name.mkv") == expect_host_dst("spaced dir", "clean.comma, name.mkv")
 }
 
 test "help exits and prints version" {
@@ -1114,9 +1130,11 @@ fn regression_cmd(src: str, dst: str) -> Mkclean {
 /// and does not print "Generating Cues from scratch". --unsafe drops CRC-32 and
 /// PrevSize. --live writes 134 0x0A bytes, an infinite segment, and no cues.
 test "keep-cues reuses source cues and matches the C regression bytes" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-keep.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "keep.mkv")?
         let cmd = regression_cmd(src, dst.clone())
         cmd.keep_cues = true
         cmd.quiet = false
@@ -1138,9 +1156,11 @@ test "keep-cues reuses source cues and matches the C regression bytes" {
 /// Cite: mkclean.c ForcePosition on the first cluster before OptimizeCues.
 /// mkvmerge's source cluster is 4%; the seek estimate reports 2%.
 test "keep-cues mkvmerge progress uses the first-cluster estimate" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-mkvmerge-default.mkv")?
-        let dst = "/tmp/blood-issue37-keep-merge.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "keep-merge.mkv")?
         let cmd = regression_cmd(src, dst.clone())
         cmd.keep_cues = true
         cmd.quiet = false
@@ -1152,9 +1172,11 @@ test "keep-cues mkvmerge progress uses the first-cluster estimate" {
 }
 
 test "unsafe omits crc and prevsize and matches C mkclean" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-unsafe.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "unsafe.mkv")?
         let cmd = regression_cmd(src, dst.clone())
         cmd.unsafe = true
         cmd.quiet = false
@@ -1170,9 +1192,11 @@ test "unsafe omits crc and prevsize and matches C mkclean" {
 }
 
 test "live writes junk, drops cues, and matches C mkclean" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-live.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "live.mkv")?
         let cmd = regression_cmd(src, dst.clone())
         cmd.live = true
         cmd.quiet = false
@@ -1223,9 +1247,11 @@ test "decimal timecodescale is zero and keeps the regression bytes" {
     assert flags_of(cmd).timestamp_scale == 500000
     cmd.timecodescale = .Some("0x0000000100000002")
     assert flags_of(cmd).timestamp_scale == 4294967298i64
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-ts.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "ts.mkv")?
         let run_cmd = regression_cmd(src, dst.clone())
         run_cmd.timecodescale = .Some("500000")
         run_cmd.quiet = true
@@ -1239,9 +1265,11 @@ test "decimal timecodescale is zero and keeps the regression bytes" {
 /// Cite: mkclean.c remux forces cluster position from the next main-track block
 /// before GenerateCueEntries prints Progress 2/3.
 test "remux matches C cue progress and ffmpeg bytes" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-remux.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "remux.mkv")?
         let cmd = regression_cmd(src, dst.clone())
         cmd.remux = true
         cmd.quiet = false
@@ -1264,9 +1292,11 @@ test "remux matches C cue progress and ffmpeg bytes" {
 /// Cite: mkclean.c ApplyBufferOption. A size inside 4..16384 does not change
 /// the cleaned bytes. Decimal `--timecodescale` stays on the source scale.
 test "read-buffer 64 keeps the regression bytes" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-rbuf.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "rbuf.mkv")?
         let args: Vec<str> = []
         args.push("mkclean")
         args.push("--regression")
@@ -1287,9 +1317,11 @@ test "read-buffer 64 keeps the regression bytes" {
 /// Cite: mkclean.c ShowProgress, EndProgress, and `if (!Quiet)` status lines.
 /// `--quiet --regression` keeps the regression bytes and writes no stderr.
 test "quiet regression stderr is empty and bytes match" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-quiet.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "quiet.mkv")?
         let args: Vec<str> = []
         args.push("mkclean")
         args.push("--regression")
@@ -1310,9 +1342,11 @@ test "quiet regression stderr is empty and bytes match" {
 /// has no DateUTC, so a non-regression run stores the current corec second.
 /// That date (and the Info CRC over it) is the only part that is not stable.
 test "non-regression writing app is mkclean 0.10.0" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-noreg.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "noreg.mkv")?
         let args: Vec<str> = []
         args.push("mkclean")
         args.push("--quiet")
@@ -1336,9 +1370,11 @@ test "non-regression writing app is mkclean 0.10.0" {
 /// Cite: mkclean.c BufStream_SetSize. A 4 KiB read and write buffer still
 /// produces the regression bytes.
 test "4 kib buffers keep the regression bytes" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-ffmpeg-default.mkv")?
-        let dst = "/tmp/blood-issue37-buf4.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "buf4.mkv")?
         let args: Vec<str> = []
         args.push("mkclean")
         args.push("--regression")
@@ -1393,9 +1429,11 @@ test "negative buffer size exits -8" {
 /// Cite: mkclean.c relacing. A laced A_AAC block that crosses the next cluster
 /// is split on frame duration (1024 samples). Vorbis durations stay deferred.
 test "remux splits laced aac and matches the mkvmerge bytes" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let src = corpus_src("test-mkvmerge-default.mkv")?
-        let dst = "/tmp/blood-issue37-remux-merge.mkv".clone()
+        let dst = std.test.TempDir.join(tmp, "remux-merge.mkv")?
         let cmd = regression_cmd(src, dst.clone())
         cmd.remux = true
         cmd.quiet = true

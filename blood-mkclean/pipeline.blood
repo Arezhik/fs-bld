@@ -3940,6 +3940,90 @@ fn corpus_rel() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     ""
 }
 
+/// Permission and unsupported link errors are skippable on hosts that cannot
+/// create the link (Windows symlink is ENOSYS, "Function not implemented").
+/// Any other kind stays a test failure.
+fn link_unsupported_text(kind: std.sys.IoKind) -> str {
+    let text = std.sys.IoKind.message(kind)
+    let named = match kind {
+        .Denied => true,
+        .NotPermitted => true,
+        _ => false,
+    }
+    if named {
+        return text
+    }
+    if text == "Function not implemented" || text == "Permission denied" || text == "Operation not permitted" || text == "Operation not supported" || text == "Not supported" {
+        return text
+    }
+    if text.contains("not implemented") || text.contains("not permitted") || text.contains("Permission denied") || text.contains("not supported") || text.contains("privilege") {
+        return text
+    }
+    ""
+}
+
+fn finish_link_create(label: str, mode: i32, kind: std.sys.IoKind, path: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if mode == 1 {
+        return true
+    }
+    let reason = link_unsupported_text(kind)
+    if reason.len() > 0 {
+        let msg = "skip: ".clone()
+        msg.push(label)
+        msg.push(" creation not permitted: ")
+        msg.push(reason)
+        msg.push("\n")
+        write_err(msg)?
+        return false
+    }
+    fail std.sys.io(kind, path)
+}
+
+fn symlink_or_skip(target: str, link: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode: i32 = 0
+    let caught_kind = std.sys.IoKind.NotFound
+    let caught_path = "".clone()
+    try {
+        std.sys.Fs.symlink(target, link)?
+        mode = 1
+    } catch {
+        std.sys.IoError { path, kind } => {
+            caught_kind = kind
+            caught_path = path.clone()
+            mode = 2
+        },
+    }
+    finish_link_create("symlink", mode, caught_kind, caught_path)?
+}
+
+fn hardlink_or_skip(src: str, dst: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode: i32 = 0
+    let caught_kind = std.sys.IoKind.NotFound
+    let caught_path = "".clone()
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+        mode = 1
+    } catch {
+        std.sys.IoError { path, kind } => {
+            caught_kind = kind
+            caught_path = path.clone()
+            mode = 2
+        },
+    }
+    finish_link_create("hard link", mode, caught_kind, caught_path)?
+}
+
+test "unimplemented and permission link errors are skippable" {
+    let missing = std.sys.io_of(std.os.ENOSYS, "link.mkv")
+    let reason = link_unsupported_text(missing.kind)
+    assert reason.len() > 0
+    assert link_unsupported_text(std.sys.IoKind.Denied).len() > 0
+    assert link_unsupported_text(std.sys.IoKind.NotPermitted).len() > 0
+    assert link_unsupported_text(std.sys.IoKind.NotFound) == ""
+    assert link_unsupported_text(std.sys.IoKind.Exists) == ""
+    assert link_unsupported_text(std.sys.IoKind.Invalid) == ""
+}
+
 test "read buffer follows a symlink to the corpus" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let tmp = std.test.TempDir.new()?
@@ -3950,7 +4034,9 @@ test "read buffer follows a symlink to the corpus" {
         let link = std.test.TempDir.join(tmp, "link.mkv")?
         let out_link = std.test.TempDir.join(tmp, "out-link.mkv")?
         let out_file = std.test.TempDir.join(tmp, "out-file.mkv")?
-        std.sys.Fs.symlink(corpus.clone(), link)?
+        if !symlink_or_skip(corpus.clone(), link)? {
+            return
+        }
         let flags = quiet_regression_flags()
         let code_file = run_remux_buffered(corpus, out_file, flags, 64, 0)?
         let code_link = run_remux_buffered(link, out_link, flags, 64, 0)?
@@ -3973,8 +4059,12 @@ test "read buffer follows a chained symlink to the corpus" {
         let link2 = std.test.TempDir.join(tmp, "link2.mkv")?
         let out_link = std.test.TempDir.join(tmp, "out-link.mkv")?
         let out_file = std.test.TempDir.join(tmp, "out-file.mkv")?
-        std.sys.Fs.symlink(corpus.clone(), link1.clone())?
-        std.sys.Fs.symlink(link1, link2)?
+        if !symlink_or_skip(corpus.clone(), link1.clone())? {
+            return
+        }
+        if !symlink_or_skip(link1, link2)? {
+            return
+        }
         let flags = quiet_regression_flags()
         let code_file = run_remux_buffered(corpus, out_file, flags, 64, 0)?
         let code_link = run_remux_buffered(link2, out_link, flags, 64, 0)?
@@ -3996,7 +4086,9 @@ test "symlink input targeting the destination is refused" {
         let link = std.test.TempDir.join(tmp, "link.mkv")?
         let original = std.sys.Fs.read(rel)?
         std.sys.Fs.write(src.clone(), original.clone())?
-        std.sys.Fs.symlink(src.clone(), link)?
+        if !symlink_or_skip(src.clone(), link)? {
+            return
+        }
         let code = run_remux_buffered(link, src.clone(), quiet_regression_flags(), 64, 0)?
         assert code == -2
         let after = std.sys.Fs.read(src)?
@@ -4014,7 +4106,9 @@ test "symlink output targeting the source is refused" {
         let outlink = std.test.TempDir.join(tmp, "outlink.mkv")?
         let original = std.sys.Fs.read(rel)?
         std.sys.Fs.write(src.clone(), original.clone())?
-        std.sys.Fs.symlink(src.clone(), outlink)?
+        if !symlink_or_skip(src.clone(), outlink)? {
+            return
+        }
         let code = run_remux_buffered(src.clone(), outlink, quiet_regression_flags(), 64, 0)?
         assert code == -2
         let after = std.sys.Fs.read(src)?
@@ -6786,7 +6880,9 @@ test "progress percent is space padded" {
 }
 
 test "default flags regression rewrites the ffmpeg corpus" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let flags = Phase1Flags {
             regression: true, quiet: false, live: false, unsafe: false, keep_cues: false,
             remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1, doctype: 0, timestamp_scale: 0, alt_3d: false, alt_track: 0 - 1,
@@ -6803,10 +6899,12 @@ test "default flags regression rewrites the ffmpeg corpus" {
             }
         }
         assert src.len() > 0
-        let code = run_remux(src, "/tmp/blood-issue36-ffmpeg-default.mkv", flags)?
+        let dst = std.test.TempDir.join(tmp, "ffmpeg-default.mkv")?
+        let err_path = std.test.TempDir.join(tmp, "err.txt")?
+        let code = run_remux(src, dst.clone(), flags)?
         let err_now = std.sys.Stdio.Capture.stderr_text()?
         if code != 0 {
-            std.sys.write_text("/tmp/blood-issue36-err.txt", err_now)?
+            std.sys.write_text(err_path, err_now)?
             assert code == 0
         }
         assert code == 0
@@ -6817,40 +6915,39 @@ test "default flags regression rewrites the ffmpeg corpus" {
         assert err.contains("The Range element at 382")
         assert !err.contains("stub")
         assert !err.contains("Processing ")
-        let out = std.sys.Fs.read("/tmp/blood-issue36-ffmpeg-default.mkv")?
+        let out = std.sys.Fs.read(dst)?
         assert out.len() == 137743
         assert std.enc.hex_str(std.crypto.sha256(out)) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
     }
 }
 
 test "hard link destination is refused and the source stays" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
         let raw: Vec<u8> = []
         raw.push(0x1Au8)
         raw.push(0x45u8)
         raw.push(0xDFu8)
         raw.push(0xA3u8)
-        std.sys.Fs.write("/tmp/blood-issue36-hl-src.mkv", raw.clone())?
-        if std.sys.Fs.exists("/tmp/blood-issue36-hl-dst.mkv")? {
-            std.sys.Fs.remove("/tmp/blood-issue36-hl-dst.mkv")?
+        let src = std.test.TempDir.join(tmp, "hl-src.mkv")?
+        let dst = std.test.TempDir.join(tmp, "hl-dst.mkv")?
+        std.sys.Fs.write(src.clone(), raw.clone())?
+        if !hardlink_or_skip(src.clone(), dst.clone())? {
+            return
         }
-        let link = std.sys.command("ln")
-        std.sys.arg(mut link, "/tmp/blood-issue36-hl-src.mkv")
-        std.sys.arg(mut link, "/tmp/blood-issue36-hl-dst.mkv")
-        let _ran = std.sys.Process.run(link)?
-        assert same_inode("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv")
+        assert same_inode(src.clone(), dst.clone())
         let flags = Phase1Flags {
             regression: true, quiet: true, live: false, unsafe: false, keep_cues: false,
             remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1, doctype: 0, timestamp_scale: 0, alt_3d: false, alt_track: 0 - 1,
         }
-        let code = run_remux("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv", flags)?
+        let code = run_remux(src.clone(), dst, flags)?
         assert code < 0
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("same file")
-        let kept = std.sys.Fs.read("/tmp/blood-issue36-hl-src.mkv")?
+        let kept = std.sys.Fs.read(src)?
         assert kept.len() == raw.len()
         assert kept[0] == 0x1Au8
-        std.sys.Fs.remove("/tmp/blood-issue36-hl-src.mkv")?
     }
 }
 
