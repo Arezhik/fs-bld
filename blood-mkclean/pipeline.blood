@@ -10,7 +10,11 @@ pub struct Phase1Flags {
     keep_cues: bool,
     remux_flag: bool,
     optimize: bool,
+    /// Cite: mkclean.c OptimizeVideo. False for --optimize_nv.
+    optimize_video: bool,
     unoptimize: bool,
+    /// Cite: mkclean.c CompressionAlgo. -1 none, 0 zlib.
+    comp_algo: i64,
 }
 
 pub struct RemuxOutput {
@@ -1006,6 +1010,488 @@ fn apply_lacing_flags(mut doc: ebml2.element.Document, tracks: corec.node.NodeId
     }
 }
 
+/// Cite: mkclean.c InitCommonHeader. `fresh` is the TABLE_MARKER sentinel.
+struct CommonHeader {
+    fresh: bool,
+    bytes: Vec<u8>,
+}
+
+fn fresh_common_header() -> CommonHeader {
+    let bytes: Vec<u8> = []
+    CommonHeader { fresh: true, bytes: bytes }
+}
+
+fn blank_common_header() -> CommonHeader {
+    let bytes: Vec<u8> = []
+    CommonHeader { fresh: false, bytes: bytes }
+}
+
+/// Cite: mkclean.c ShrinkCommonHeader. An empty non-fresh header stays empty.
+fn shrink_common_header(mut header: CommonHeader, frames: Vec<Vec<u8>>) {
+    if !header.fresh && header.bytes.len() == 0 {
+        return
+    }
+    let frame = 0u64
+    if frames.len() > 0 && header.fresh {
+        header.bytes = frames[0].clone()
+        header.fresh = false
+        frame = 1
+    }
+    while frame < frames.len() {
+        let data = frames[frame].clone()
+        let equal = 0u64
+        while equal < data.len() && equal < header.bytes.len() {
+            if header.bytes[equal] == data[equal] {
+                equal = equal + 1
+            } else {
+                break
+            }
+        }
+        if equal != header.bytes.len() {
+            let next: Vec<u8> = []
+            let i = 0u64
+            while i < equal {
+                next.push(header.bytes[i])
+                i = i + 1
+            }
+            header.bytes = next
+        }
+        if header.bytes.len() == 0 {
+            break
+        }
+        frame = frame + 1
+    }
+}
+
+/// Cite: mkclean.c ClearCommonHeader. A marker that never saw a frame becomes empty.
+fn clear_common_header(mut header: CommonHeader) {
+    if header.fresh {
+        header.fresh = false
+        let empty: Vec<u8> = []
+        header.bytes = empty
+    }
+}
+
+fn codec_uses_zlib(codec: str) -> bool {
+    if codec == "S_USF" || codec == "S_VOBSUB" || codec == "S_HDMV/PGS" || codec == "B_VOBBTN" || codec == "V_UNCOMPRESSED" {
+        return true
+    }
+    codec.len() >= 5 && codec[0..5] == "A_PCM"
+}
+
+/// Cite: mkclean.c track compression decision (~2885). comp_algo is used only while optimizing.
+fn choose_track_encoding(codec: str, header_len: u64, existing: i64, optimize: bool, unoptimize: bool, comp_algo: i64) -> i64 {
+    if unoptimize {
+        return comp_none()
+    }
+    if !optimize {
+        return existing
+    }
+    if comp_algo != comp_none() {
+        return comp_algo
+    }
+    if codec_uses_zlib(codec) {
+        return comp_zlib()
+    }
+    if header_len > 0 {
+        return comp_headerstrip()
+    }
+    comp_none()
+}
+
+fn copy_payload(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i = i + 1
+    }
+    out
+}
+
+fn payloads_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// On-disk frames, with headerstrip restored or zlib inflated. Cite: BlockReadData.
+fn restored_frames(payload: [u8], is_simple: bool, algo: i64, header: Vec<u8>) -> Vec<Vec<u8>> {
+    let empty: Vec<Vec<u8>> = []
+    let parsed_r = try matroska2.block.parse_block(payload, is_simple)
+    if parsed_r is .Err(_) {
+        return empty
+    }
+    let .Ok(parsed) = parsed_r else {
+        return empty
+    }
+    let block = parsed
+    if algo == comp_headerstrip() && header.len() > 0 {
+        let _ok = matroska2.block.block_apply_header_strip(mut block, header)
+    }
+    let read_r = try matroska2.block.block_read_data(mut block, payload)
+    if read_r is .Err(_) {
+        return empty
+    }
+    let frames: Vec<Vec<u8>> = []
+    let n = matroska2.block.block_get_frame_count(block.clone())
+    let i = 0u64
+    while i < n {
+        let frame_r = try matroska2.block.block_get_frame(block.clone(), i, true)
+        if frame_r is .Ok(frame) {
+            let bytes = frame.data.clone()
+            if algo == comp_zlib() {
+                let plain_r = try uncompress_frame_zlib(bytes.clone())
+                if plain_r is .Ok(plain) {
+                    frames.push(plain)
+                } else {
+                    return empty
+                }
+            } else {
+                frames.push(bytes)
+            }
+        } else {
+            return empty
+        }
+        i = i + 1
+    }
+    frames
+}
+
+fn encoded_frames(frames: Vec<Vec<u8>>, algo: i64, header: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i = 0u64
+    while i < frames.len() {
+        let frame = frames[i].clone()
+        if algo == comp_headerstrip() {
+            let stripped_r = try compress_frame_headerstrip(frame.clone(), header.clone())
+            if stripped_r is .Ok(stripped) {
+                out.push(stripped)
+            } else {
+                let failed: Vec<Vec<u8>> = []
+                return failed
+            }
+        } else if algo == comp_zlib() {
+            let zipped_r = try compress_frame_zlib(frame.clone())
+            if zipped_r is .Ok(zipped) {
+                out.push(zipped)
+            } else {
+                let failed: Vec<Vec<u8>> = []
+                return failed
+            }
+        } else {
+            out.push(frame)
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn render_replaced_frames(payload: [u8], is_simple: bool, frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let parsed_r = try matroska2.block.parse_block(payload, is_simple)
+    if parsed_r is .Err(_) {
+        return empty
+    }
+    let .Ok(parsed) = parsed_r else {
+        return empty
+    }
+    let block = parsed
+    let data: Vec<u8> = []
+    let sizes: Vec<i64> = []
+    let disks: Vec<i64> = []
+    let i = 0u64
+    while i < frames.len() {
+        let frame = frames[i].clone()
+        let j = 0u64
+        while j < frame.len() {
+            data.push(frame[j])
+            j = j + 1
+        }
+        sizes.push(frame.len().to_i64())
+        disks.push(frame.len().to_i64())
+        i = i + 1
+    }
+    block.data = data
+    block.frame_sizes = sizes
+    block.disk_sizes = disks
+    block.data_set = true
+    let strip: Vec<u8> = []
+    block.header_strip = strip
+    let rendered_r = try matroska2.block.render_block(mut block)
+    if rendered_r is .Ok(rendered) {
+        return rendered
+    }
+    empty
+}
+
+/// Cite: mkclean.c BlockIsCompressed. Headerstrip is not "compressed" for the scan.
+fn block_is_compressed(doc: ebml2.element.Document, track: corec.node.NodeId) -> bool {
+    let encodings = find_id(doc, track, matroska2.schema.CONTENT_ENCODINGS_ID)
+    if encodings is .None {
+        return false
+    }
+    let .Some(encodings_id) = encodings else {
+        return false
+    }
+    let encoding = find_id(doc, encodings_id, matroska2.schema.CONTENT_ENCODING_ID)
+    if encoding is .None {
+        return false
+    }
+    let .Some(encoding_id) = encoding else {
+        return false
+    }
+    if kids(doc, encoding_id).len() == 0 {
+        return false
+    }
+    if ebml2.element.next_sibling(doc, encoding_id) is .Some(_) {
+        return true
+    }
+    let compression = find_id(doc, encoding_id, matroska2.schema.CONTENT_COMPRESSION_ID)
+    if compression is .None {
+        return true
+    }
+    let .Some(compression_id) = compression else {
+        return true
+    }
+    if find_id(doc, compression_id, matroska2.schema.CONTENT_COMP_ALGO_ID) is .Some(algo_id) {
+        return read_uint(doc, algo_id) != comp_headerstrip().to_u64()
+    }
+    true
+}
+
+fn track_node(doc: ebml2.element.Document, tracks: corec.node.NodeId, number: u64) -> Option<corec.node.NodeId> {
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        if (child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0) == number {
+            return .Some(track)
+        }
+    }
+    .None
+}
+
+fn existing_scope(doc: ebml2.element.Document, track: corec.node.NodeId) -> u64 {
+    let encodings = find_id(doc, track, matroska2.schema.CONTENT_ENCODINGS_ID)
+    if encodings is .None {
+        return scope_block()
+    }
+    let .Some(encodings_id) = encodings else {
+        return scope_block()
+    }
+    let encoding = find_id(doc, encodings_id, matroska2.schema.CONTENT_ENCODING_ID)
+    if encoding is .None {
+        return scope_block()
+    }
+    let .Some(encoding_id) = encoding else {
+        return scope_block()
+    }
+    if find_id(doc, encoding_id, matroska2.schema.CONTENT_ENCODING_SCOPE_ID) is .Some(scope_id) {
+        return read_uint(doc, scope_id)
+    }
+    scope_block()
+}
+
+/// Cite: mkclean.c CodecPrivate zlib trial. A skipped trial must not clear encoding.
+fn trial_codec_private(doc: ebml2.element.Document, track: corec.node.NodeId, encoding: i64, scope: u64, optimize: bool, comp_algo: i64) -> (i64, u64) {
+    if !((optimize || encoding != comp_none()) && encoding != comp_headerstrip() && scope != scope_private()) {
+        return (encoding, scope)
+    }
+    let private_bytes = track_codec_private(doc, track_from(track))
+    if private_bytes.len() == 0 {
+        return (encoding, scope)
+    }
+    let extra = if encoding == comp_none() { 13u64 } else { 3u64 }
+    if comp_algo != comp_zlib() {
+        extra = extra + 1
+    }
+    let compressed_r = try compress_frame_zlib(private_bytes.clone())
+    if compressed_r is .Ok(compressed) {
+        if compressed.len() + extra < private_bytes.len() {
+            return (comp_algo, scope | scope_private())
+        }
+    }
+    (encoding, scope)
+}
+
+fn rewrite_track_blocks(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, number: u64, source_algo: i64, source_header: Vec<u8>, dest_algo: i64, dest_header: Vec<u8>) {
+    let i = 0u64
+    while i < clusters.len() {
+        for child in kids(doc, clusters[i]) {
+            let eid = ebml2.element.Document.body(doc, child).ebml_id
+            let block_id = child
+            let is_simple = eid == matroska2.schema.SIMPLE_BLOCK_ID
+            let matched = false
+            if is_simple {
+                matched = true
+            } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                    block_id = block
+                    is_simple = false
+                    matched = true
+                }
+            }
+            if !matched {
+                continue
+            }
+            let payload = ebml2.element.Document.body(doc, block_id).bytes.clone()
+            let track_r = try matroska2.block.parse_block(payload.clone(), is_simple)
+            if track_r is .Err(_) {
+                continue
+            }
+            let .Ok(peek) = track_r else {
+                continue
+            }
+            if peek.track_number != number {
+                continue
+            }
+            let plain = restored_frames(payload.clone(), is_simple, source_algo, source_header.clone())
+            if plain.len() == 0 {
+                continue
+            }
+            let next = encoded_frames(plain, dest_algo, dest_header.clone())
+            if next.len() == 0 {
+                continue
+            }
+            let rendered = render_replaced_frames(payload.clone(), is_simple, next)
+            if rendered.len() == 0 || payloads_equal(rendered, payload) {
+                continue
+            }
+            ebml2.scalar.set_binary(mut doc, block_id, rendered)
+            ebml2.element.set_size_length(mut doc, block_id, 0)
+        }
+        i = i + 1
+    }
+}
+
+/// Cite: mkclean.c Optimize scan (~2373) and the per-track encoding switch (~2885).
+fn apply_track_compression(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, profile: u32, flags: Phase1Flags) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !flags.optimize && !flags.unoptimize {
+        return
+    }
+    let headers: Vec<CommonHeader> = []
+    if flags.optimize && !flags.unoptimize {
+        if !flags.quiet {
+            write_err("Optimizing...\r\n")?
+        }
+        for track in kids(doc, tracks) {
+            if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+                continue
+            }
+            let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
+            while headers.len() <= number {
+                headers.push(blank_common_header())
+            }
+            let kind = child_uint(doc, track, matroska2.schema.TRACK_TYPE_ID)?? 0
+            // Cite: mkclean.c OptimizeTrack = 0 for video under --optimize_nv.
+            // The header stays blank so the scan ignores the track. Source
+            // ContentEncodings stay until the decision below removes them and
+            // the block rewrite restores frames from the original encoding.
+            if flags.optimize_video || kind != 1 {
+                headers[number] = fresh_common_header()
+            }
+        }
+        let c = 0u64
+        while c < clusters.len() {
+            for child in kids(doc, clusters[c]) {
+                let eid = ebml2.element.Document.body(doc, child).ebml_id
+                let block_id = child
+                let is_simple = false
+                if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+                    block_id = child
+                    is_simple = true
+                } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                    if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                        block_id = block
+                        is_simple = false
+                    } else {
+                        continue
+                    }
+                } else {
+                    continue
+                }
+                let payload = ebml2.element.Document.body(doc, block_id).bytes.clone()
+                let peek_r = try matroska2.block.parse_block(payload.clone(), is_simple)
+                if peek_r is .Err(_) {
+                    continue
+                }
+                let .Ok(peek) = peek_r else {
+                    continue
+                }
+                let number = peek.track_number
+                if number >= headers.len() {
+                    continue
+                }
+                let track = track_node(doc, tracks, number)
+                if track is .None {
+                    continue
+                }
+                let .Some(track_id) = track else {
+                    continue
+                }
+                if block_is_compressed(doc, track_id) {
+                    continue
+                }
+                let source_header = track_get_compression_header(doc, track_from(track_id))
+                let source_algo = if source_header.len() > 0 { comp_headerstrip() } else { comp_none() }
+                let frames = restored_frames(payload, is_simple, source_algo, source_header)
+                if frames.len() == 0 {
+                    continue
+                }
+                let slot = headers[number].clone()
+                shrink_common_header(mut slot, frames)
+                headers[number] = slot
+            }
+            c = c + 1
+        }
+        let n = 0u64
+        while n < headers.len() {
+            let slot = headers[n].clone()
+            clear_common_header(mut slot)
+            headers[n] = slot
+            n = n + 1
+        }
+    }
+    for track in kids(doc, tracks) {
+        if ebml2.element.Document.body(doc, track).ebml_id != matroska2.schema.TRACK_ENTRY_ID {
+            continue
+        }
+        let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
+        let codec = child_text(doc, track, matroska2.schema.CODEC_ID_ID)
+        let owned = track_from(track)
+        let existing = track_get_block_compression(doc, owned, profile)
+        let source_header = track_get_compression_header(doc, track_from(track))
+        let header_len = if number < headers.len() { headers[number].bytes.len() } else { 0 }
+        let encoding = choose_track_encoding(codec, header_len, existing, flags.optimize, flags.unoptimize, flags.comp_algo)
+        let scope = if encoding == comp_none() { 0 } else { existing_scope(doc, track) }
+        let tried = trial_codec_private(doc, track, encoding, scope, flags.optimize, flags.comp_algo)
+        let dest = tried.0
+        let dest_scope = tried.1
+        let dest_header = if number < headers.len() { headers[number].bytes.clone() } else { copy_payload([]) }
+        if dest == comp_zlib() || dest == comp_bzlib() || dest == comp_lzo1x() {
+            let _had = track_set_compression_algo(mut doc, track_from(track), dest_scope, profile, comp_zlib())
+            let mut_track = track_from(track)
+            track_sync_codec_private(mut doc, mut mut_track, profile)
+            rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_zlib(), copy_payload([]))
+        } else if dest == comp_headerstrip() {
+            let _had = track_set_compression_header(mut doc, track_from(track), dest_header.clone(), profile)
+            rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_headerstrip(), dest_header)
+        } else if existing != comp_none() || find_id(doc, track, matroska2.schema.CONTENT_ENCODINGS_ID) is .Some(_) {
+            let _had = track_set_compression_none(mut doc, track_from(track))
+            rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_none(), copy_payload([]))
+        }
+    }
+}
+
 fn main_track_number(doc: ebml2.element.Document, tracks: corec.node.NodeId) -> Option<u64> {
     let audio = 0u64
     let have_audio = false
@@ -1818,6 +2304,12 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     }
     reorder_info(mut doc, info_id)
     let _kept = reduce_size(mut doc, info_id, reg, profile, flags.quiet, flags.unsafe)?
+    // Cite: mkclean.c WebM output disables optimization (UnOptimize = 1, Optimize = 0).
+    let flags = flags
+    if profile == matroska2.schema.PROFILE_WEBM {
+        flags.optimize = false
+        flags.unoptimize = true
+    }
     let old_writing = child_text(doc, info_id, matroska2.schema.WRITING_APP_ID)
     let new_writing = writing_app(child_text(doc, info_id, matroska2.schema.MUXING_APP_ID), old_writing.clone(), flags)
     // Cite mkclean.c ~2218: new writing-app length minus the old length, plus 2.
@@ -1836,6 +2328,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     if tracks is .Some(track_id) {
         laced = link_clusters(mut doc, clusters.clone(), track_id, reg, profile, flags.quiet, flags.unsafe)?
         apply_lacing_flags(mut doc, track_id, laced)
+        apply_track_compression(mut doc, clusters.clone(), track_id, profile, flags)?
     } else {
         let i = 0
         while i < clusters.len() {
@@ -2085,7 +2578,7 @@ pub fn fold_exit(code: i32) -> u8 {
 test "writing app regression keeps the lavf source" {
     let flags = Phase1Flags {
         regression: true, quiet: false, live: false, unsafe: false, keep_cues: false,
-        remux_flag: false, optimize: false, unoptimize: false,
+        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
     }
     assert writing_app("Lavf61.7.103", "Lavf61.7.103", flags) == "mkclean regression from Lavf61.7.103"
 }
@@ -2093,7 +2586,7 @@ test "writing app regression keeps the lavf source" {
 test "writing app skips a mkclean 0.9 prefix only at the start" {
     let flags = Phase1Flags {
         regression: true, quiet: true, live: false, unsafe: false, keep_cues: false,
-        remux_flag: false, optimize: false, unoptimize: false,
+        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
     }
     let mux = "libebml2 v0.21.3 + libmatroska2 v0.22.3"
     let writing = "mkclean 0.9.0 o from Lavf61.7.103"
@@ -2121,7 +2614,7 @@ test "default flags regression rewrites the ffmpeg corpus" {
     provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
         let flags = Phase1Flags {
             regression: true, quiet: false, live: false, unsafe: false, keep_cues: false,
-            remux_flag: false, optimize: false, unoptimize: false,
+            remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
         }
         let candidates: Vec<str> = []
         candidates.push("test-corpus/test-ffmpeg-default.mkv")
@@ -2173,7 +2666,7 @@ test "hard link destination is refused and the source stays" {
         assert same_inode("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv")
         let flags = Phase1Flags {
             regression: true, quiet: true, live: false, unsafe: false, keep_cues: false,
-            remux_flag: false, optimize: false, unoptimize: false,
+            remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
         }
         let code = run_remux("/tmp/blood-issue36-hl-src.mkv", "/tmp/blood-issue36-hl-dst.mkv", flags)?
         assert code < 0
@@ -2247,10 +2740,66 @@ fn bytes_has(hay: [u8], needle: [u8]) -> bool {
     false
 }
 
+test "shrink common header keeps only the shared prefix" {
+    let header = fresh_common_header()
+    let frames: Vec<Vec<u8>> = []
+    let first: Vec<u8> = []
+    first.push(1u8)
+    first.push(2u8)
+    first.push(3u8)
+    let second: Vec<u8> = []
+    second.push(1u8)
+    second.push(2u8)
+    second.push(9u8)
+    frames.push(first)
+    frames.push(second)
+    shrink_common_header(mut header, frames)
+    assert !header.fresh
+    assert header.bytes.len() == 2
+    assert header.bytes[0] == 1u8
+    assert header.bytes[1] == 2u8
+    let next: Vec<Vec<u8>> = []
+    let third: Vec<u8> = []
+    third.push(1u8)
+    third.push(0u8)
+    next.push(third)
+    shrink_common_header(mut header, next)
+    assert header.bytes.len() == 1
+    clear_common_header(mut header)
+    assert header.bytes.len() == 1
+    let again = fresh_common_header()
+    clear_common_header(mut again)
+    let late: Vec<Vec<u8>> = []
+    let byte: Vec<u8> = []
+    byte.push(9u8)
+    late.push(byte)
+    shrink_common_header(mut again, late)
+    assert again.bytes.len() == 0
+}
+
+test "track encoding follows optimize, no-optimize, and compalgo" {
+    let zlib = comp_zlib()
+    let strip = comp_headerstrip()
+    let none = comp_none()
+    assert choose_track_encoding("V_MPEG4/ISO/AVC", 4, none, true, false, none) == strip
+    assert choose_track_encoding("S_USF", 0, none, true, false, none) == zlib
+    assert choose_track_encoding("S_VOBSUB", 0, none, true, false, none) == zlib
+    assert choose_track_encoding("S_HDMV/PGS", 0, none, true, false, none) == zlib
+    assert choose_track_encoding("B_VOBBTN", 0, none, true, false, none) == zlib
+    assert choose_track_encoding("V_UNCOMPRESSED", 0, none, true, false, none) == zlib
+    assert choose_track_encoding("A_PCM/INT/LIT", 0, none, true, false, none) == zlib
+    assert choose_track_encoding("A_OPUS", 0, none, true, false, none) == none
+    assert choose_track_encoding("V_A_PCM", 0, none, true, false, none) == none
+    assert choose_track_encoding("V_MPEG4/ISO/AVC", 4, zlib, false, true, none) == none
+    assert choose_track_encoding("V_MPEG4/ISO/AVC", 4, zlib, false, false, none) == zlib
+    assert choose_track_encoding("A_OPUS", 2, none, true, false, zlib) == zlib
+    assert choose_track_encoding("A_OPUS", 2, none, false, false, zlib) == none
+}
+
 fn edge_flags(quiet: bool) -> Phase1Flags {
     Phase1Flags {
         regression: true, quiet: quiet, live: false, unsafe: false, keep_cues: false,
-        remux_flag: false, optimize: false, unoptimize: false,
+        remux_flag: false, optimize: false, optimize_video: true, unoptimize: false, comp_algo: 0 - 1,
     }
 }
 
