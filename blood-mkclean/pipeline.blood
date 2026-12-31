@@ -22,6 +22,9 @@ pub struct Phase1Flags {
     /// Cite: mkclean.c --alt-3d. The track number is `alt_track`.
     alt_3d: bool,
     alt_track: i64,
+    /// Cite: mkclean.c GetTimeDate. Corec seconds since 2001-01-01. Regression
+    /// ignores this and stores 1. `main` fills the live clock; tests leave 1.
+    date_seconds: i64 = 1,
 }
 
 pub struct RemuxOutput {
@@ -126,6 +129,26 @@ fn copy_bytes(data: [u8], start: u64, n: u64) -> Vec<u8> {
 
 fn write_err(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes(text)?
+}
+
+/// Cite: mkclean.c WriteBufferKiB * 1024. A missing buffer (kib <= 0) is one write.
+/// An empty payload is zero chunks.
+pub fn write_chunk_count(len: u64, kib: i64) -> u64 {
+    if len == 0 {
+        return 0
+    }
+    let size = 0u64
+    if kib > 0 {
+        size = kib.to_u64() * 1024
+    }
+    if size == 0 || len <= size {
+        return 1
+    }
+    let n = len / size
+    if len % size != 0 {
+        n = n + 1
+    }
+    n
 }
 
 fn profile_c_name(profile: u32) -> str {
@@ -2128,6 +2151,44 @@ fn cluster_has_cue_block(doc: ebml2.element.Document, cluster: corec.node.NodeId
     false
 }
 
+/// Cite: mkclean.c NextPos just before OptimizeCues. Cluster 0 is ForcePosition'd
+/// to this estimate; the other clusters still have their source positions.
+fn first_kept_cluster_pos(mut doc: ebml2.element.Document, info: corec.node.NodeId, tracks: Option<corec.node.NodeId>, chapters: Option<corec.node.NodeId>, attachments: Option<corec.node.NodeId>, tags: Option<corec.node.NodeId>, cues: corec.node.NodeId, unsafe: bool) -> i64 fails { ebml2.master.MasterError } {
+    let seek_slot = if unsafe { 17i64 } else { 23 }
+    let next = 38 + 4 * seek_slot
+    if attachments is .Some(_) {
+        next = next + if unsafe { 18 } else { 24 }
+    }
+    if chapters is .Some(_) {
+        next = next + seek_slot
+    }
+    next = next + element_full(mut doc, info)? + 60
+    if tracks is .Some(id) {
+        next = next + element_full(mut doc, id)?
+    }
+    if chapters is .Some(id) {
+        next = next + element_full(mut doc, id)?
+    }
+    if attachments is .Some(id) {
+        next = next + element_full(mut doc, id)?
+    }
+    if tags is .Some(id) {
+        next = next + element_full(mut doc, id)?
+    }
+    next = next + element_full(mut doc, cues)?
+    let extra = EXTRA_SEEK_SPACE * 2
+    if tags is .None {
+        extra = extra + EXTRA_SEEK_SPACE
+    }
+    if attachments is .None {
+        extra = extra + EXTRA_SEEK_SPACE
+    }
+    if chapters is .None {
+        extra = extra + EXTRA_SEEK_SPACE
+    }
+    next + extra
+}
+
 /// Cite: LinkCueCluster and OptimizeCues when the cues were kept, not created.
 /// Each cue increments the phase, then EndProgress runs before the clusters settle.
 fn link_kept_cues(mut doc: ebml2.element.Document, cues: corec.node.NodeId, clusters: Vec<corec.node.NodeId>, scale: u64, total_size: i64, phases: i32, quiet: bool) -> Vec<CueRef> needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -2362,18 +2423,46 @@ fn build_head(mut doc: ebml2.element.Document, profile: u32, unsafe: bool) -> co
     head
 }
 
+/// Cite: mkclean.c MuxingApp. Regression keeps the fixed names. Otherwise the
+/// string is `libebml2 v` + `libmatroska2 v` from the C 0.21.3 / 0.22.3 build.
+fn muxing_app_value(regression: bool) -> str {
+    if regression {
+        "libebml2 + libmatroska2"
+    } else {
+        "libebml2 v0.21.3 + libmatroska2 v0.22.3"
+    }
+}
+
+/// Cite: mkclean.c GetTimeDate / LinuxToDateTime. Regression is datetime 1.
+/// Otherwise `now` is corec seconds. Zero is invalid and becomes 1.
+pub fn fresh_date_seconds(regression: bool, now: i64) -> i64 {
+    if regression {
+        return 1
+    }
+    if now == 0 {
+        return 1
+    }
+    now
+}
+
+/// Cite: mkclean.c GetTimeDate. Seconds since 2001-01-01 UTC.
+pub fn corec_now() -> i64 needs { std.sys.Clock } {
+    let shifted = corec.date.unix_to_corec_date(std.time.wall_ns() / 1000000000i64)
+    if shifted == 0 {
+        return 1
+    }
+    shifted
+}
+
 fn apply_info_apps(mut doc: ebml2.element.Document, info: corec.node.NodeId, flags: Phase1Flags) fails { ebml2.scalar.ScalarError } {
     let muxing = child_text(doc, info, matroska2.schema.MUXING_APP_ID)
     let writing = child_text(doc, info, matroska2.schema.WRITING_APP_ID)
     let next = writing_app(muxing, writing, flags)
+    let mux_text = muxing_app_value(flags.regression)
     if find_id(doc, info, matroska2.schema.MUXING_APP_ID) is .Some(id) {
-        if flags.regression {
-            set_existing_text(mut doc, id, "libebml2 + libmatroska2")
-        } else {
-            set_existing_text(mut doc, id, "libebml2 + libmatroska2")
-        }
-    } else if flags.regression {
-        let _id = make_text(mut doc, info, matroska2.schema.MUXING_APP_ID, "libebml2 + libmatroska2")
+        set_existing_text(mut doc, id, mux_text)
+    } else {
+        let _id = make_text(mut doc, info, matroska2.schema.MUXING_APP_ID, mux_text)
     }
     if find_id(doc, info, matroska2.schema.WRITING_APP_ID) is .Some(id) {
         set_existing_text(mut doc, id, next)
@@ -2381,8 +2470,9 @@ fn apply_info_apps(mut doc: ebml2.element.Document, info: corec.node.NodeId, fla
         let _id = make_text(mut doc, info, matroska2.schema.WRITING_APP_ID, next)
     }
     // EBML_MasterGetChild updates DateUTC in place. Cite mkclean.c ~2220.
+    // Regression stores datetime 1. Remux, or a missing date, stores GetTimeDate.
     if flags.regression || flags.remux_flag || find_id(doc, info, matroska2.schema.DATE_UTC_ID) is .None {
-        let bytes = ebml2.scalar.encode_date(1)?
+        let bytes = ebml2.scalar.encode_date(fresh_date_seconds(flags.regression, flags.date_seconds))?
         if find_id(doc, info, matroska2.schema.DATE_UTC_ID) is .Some(id) {
             ebml2.scalar.set_binary(mut doc, id, bytes)
         } else {
@@ -3280,11 +3370,8 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
             delete_children_id(mut doc, elt, matroska2.schema.PREV_SIZE_ID)
             clusters.push(elt)
         } else if eid == matroska2.schema.CUES_ID && flags.keep_cues && !flags.live {
-            // Profile skips (CueRelativePosition on v2) happen while the cues are read.
-            let kept = reduce_size(mut doc, elt, reg, profile, flags.quiet, flags.unsafe)?
-            if kept {
-                source_cues = .Some(elt)
-            }
+            // Cite: mkclean.c ReduceSize(RCues) runs after EndProgress, not while loading.
+            source_cues = .Some(elt)
         } else {
             delete_node(mut doc, elt)
         }
@@ -3423,7 +3510,40 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     }
     if !flags.live && clusters.len() > 1 {
         if kept_cues is .Some(id) {
+            // Cite: ReduceSize(Cues), then the pre-OptimizeCues cluster estimate,
+            // then ReduceSize(Tracks), then LinkCueCluster progress.
+            let _kept = reduce_size(mut doc, id, reg, profile, flags.quiet, flags.unsafe)?
+            if !flags.unsafe {
+                let _crc = ebml2.master.use_checksum(mut doc, id, true)
+            }
+            if chapters is .Some(chapter_id) {
+                let _ch = reduce_size(mut doc, chapter_id, reg, profile, flags.quiet, flags.unsafe)?
+                if !flags.unsafe {
+                    let _crc = ebml2.master.use_checksum(mut doc, chapter_id, true)
+                }
+            }
+            if attachments is .Some(file_id) {
+                let _at = reduce_size(mut doc, file_id, reg, profile, flags.quiet, flags.unsafe)?
+                if !flags.unsafe {
+                    let _crc = ebml2.master.use_checksum(mut doc, file_id, true)
+                }
+            }
+            if tags is .Some(tag_id) {
+                let _tg = reduce_size(mut doc, tag_id, reg, profile, flags.quiet, flags.unsafe)?
+                if !flags.unsafe {
+                    let _crc = ebml2.master.use_checksum(mut doc, tag_id, true)
+                }
+            }
+            let saved_el = ebml2.element.element_position(doc, clusters[0])
+            let saved_sz = ebml2.element.size_position(doc, clusters[0])
+            let saved_end = ebml2.element.end_position(doc, clusters[0])
+            let guessed = first_kept_cluster_pos(mut doc, info_id, tracks, chapters, attachments, tags, id, flags.unsafe)?
+            ebml2.element.force_position(mut doc, clusters[0], guessed, saved_sz, saved_end)
+            if tracks is .Some(track_id) {
+                let _tracks = reduce_size(mut doc, track_id, reg, profile, flags.quiet, flags.unsafe)?
+            }
             cue_refs = link_kept_cues(mut doc, id, clusters.clone(), scale, total_size, phases, flags.quiet)?
+            ebml2.element.force_position(mut doc, clusters[0], saved_el, saved_sz, saved_end)
         } else if tracks is .Some(track_id) {
             let cue_stored = if flags.remux_flag { scale } else { old_scale }
             cue_refs = generate_cues(mut doc, clusters.clone(), track_id, cue_stored.to_i64(), scale.to_i64(), total_size, 2, phases, flags.quiet)?
@@ -3548,10 +3668,13 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     let prev_ts = INVALID_TS
     let i = 0
     while i < clusters.len() {
-        // Write-phase progress uses the stream offset. Layout positions stay
-        // relative to the planned segment origin, which is short by the EBML
-        // head when the source segment size is unknown.
-        show_progress(phases, phases, corec.stream.MemStream.tell(stream), total_size, flags.quiet)?
+        // Non-live clusters are placed at the output offset. Live clusters keep
+        // the source position. Cite: ShowProgress(EBML_ElementPosition, TotalSize).
+        let progress_at = corec.stream.MemStream.tell(stream)
+        if flags.live {
+            progress_at = ebml2.element.element_position(doc, clusters[i])
+        }
+        show_progress(phases, phases, progress_at, total_size, flags.quiet)?
         let bumped = bump_cluster_timestamp(mut doc, clusters[i], prev_ts)
         prev_ts = bumped.0
         render_to(mut doc, clusters[i], mut stream, false)?
@@ -3591,7 +3714,89 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     RemuxOutput { code: 0, bytes: corec.stream.MemStream.into_bytes(move stream) }
 }
 
+/// Cite: mkclean.c ReadBufferKiB. kib <= 0 reads the file in one call.
+fn read_buffered(path: str, kib: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kib <= 0 {
+        return std.sys.Fs.read(path)?
+    }
+    let size = std.sys.Fs.lstat(path)?.len
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let chunk = kib.to_u64() * 1024
+    let out: Vec<u8> = []
+    let at = 0u64
+    let failed = false
+    while at < size {
+        let n = chunk
+        if at + n > size {
+            n = size - at
+        }
+        let part = try {
+            std.sys.Fs.read_exact_at(fd, at, n)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                let empty: Vec<u8> = []
+                empty
+            },
+        }
+        if failed {
+            break
+        }
+        let i = 0u64
+        while i < part.len() {
+            out.push(part[i])
+            i = i + 1
+        }
+        at = at + n
+    }
+    std.sys.Fs.close(move fd)?
+    if failed {
+        fail std.sys.io(std.sys.IoKind.UnexpectedEof, path)
+    }
+    out
+}
+
+/// Cite: mkclean.c WriteBufferKiB * 1024. kib <= 0 is one write of the whole file.
+fn write_buffered(path: str, bytes: [u8], kib: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kib <= 0 || bytes.len() == 0 {
+        std.sys.Fs.write(path, copy_bytes(bytes, 0, bytes.len()))?
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    let chunk = kib.to_u64() * 1024
+    let at = 0u64
+    let failed = false
+    while at < bytes.len() {
+        let n = chunk
+        if at + n > bytes.len() {
+            n = bytes.len() - at
+        }
+        let slice = copy_bytes(bytes, at, n)
+        let wrote = try {
+            std.sys.write_at_non_append_fd(fd, at, slice)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                0u64
+            },
+        }
+        if failed || wrote != n {
+            failed = true
+            break
+        }
+        at = at + n
+    }
+    std.sys.Fs.close(move fd)?
+    if failed {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+}
+
 pub fn run_remux(src: str, dst: str, flags: Phase1Flags) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    run_remux_buffered(src, dst, flags, 0, 0)?
+}
+
+pub fn run_remux_buffered(src: str, dst: str, flags: Phase1Flags, read_kib: i64, write_kib: i64) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if same_path(src, dst) || same_inode(src, dst) {
         let msg = "Refusing to remux \"".clone()
         msg.push(src)
@@ -3600,7 +3805,7 @@ pub fn run_remux(src: str, dst: str, flags: Phase1Flags) -> i32 needs { std.sys.
         return -2
     }
     let data = try {
-        std.sys.Fs.read(src)?
+        read_buffered(src, read_kib)?
     } catch {
         std.sys.IoError { .. } => {
             let msg = "Could not open file \"".clone()
@@ -3634,7 +3839,7 @@ pub fn run_remux(src: str, dst: str, flags: Phase1Flags) -> i32 needs { std.sys.
         erase_file(dst)?
         return output.code
     }
-    std.sys.Fs.write(dst, output.bytes.clone())?
+    write_buffered(dst, output.bytes, write_kib)?
     set_output_mode(dst)?
     0
 }
@@ -3647,6 +3852,17 @@ pub fn fold_exit(code: i32) -> u8 {
         return (code & 255).to_u8()
     }
     code.to_u8()
+}
+
+test "muxing app and date follow regression" {
+    assert muxing_app_value(true) == "libebml2 + libmatroska2"
+    assert muxing_app_value(false) == "libebml2 v0.21.3 + libmatroska2 v0.22.3"
+    assert fresh_date_seconds(true, 800000000) == 1
+    assert fresh_date_seconds(false, 800000000) == 800000000
+    assert fresh_date_seconds(false, 0) == 1
+    provide { std.sys.Clock.Live } {
+        assert corec_now() > 700000000
+    }
 }
 
 test "writing app regression keeps the lavf source" {

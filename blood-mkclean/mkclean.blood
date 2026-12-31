@@ -459,24 +459,47 @@ fn unknown_parameter(name: str) needs { std.sys.Stdio } fails { std.sys.IoError 
 }
 
 /// Phase 1 remux. Cite: CheckMatroskaHead, CleanTracks, WriteCluster, wmain.
-fn remux(src_path: str, dst_path: str, cmd: Mkclean) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    app.pipeline.run_remux(src_path, dst_path, flags_of(cmd))?
+fn stored_buffer_kib(value: Option<str>) -> i64 {
+    if value is .Some(text) {
+        if buffer_kib_from_arg(text) is .Some(n) {
+            if n >= 4 && n <= 16384 {
+                return n
+            }
+        }
+    }
+    0
+}
+
+fn remux(src_path: str, dst_path: str, cmd: Mkclean, now: i64 = 1) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let flags = flags_of(cmd)
+    if !flags.regression {
+        flags.date_seconds = app.pipeline.fresh_date_seconds(false, now)
+    }
+    app.pipeline.run_remux_buffered(src_path, dst_path, flags, stored_buffer_kib(cmd.read_buffer), stored_buffer_kib(cmd.write_buffer))?
 }
 
 fn run(cmd: Mkclean) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    run_at(cmd, 1)?
+}
+
+fn run_at(cmd: Mkclean, now: i64) -> i32 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if cmd.version {
         print_version()?
         return -1
     }
     if cmd.src is .Some(src) {
         let dst = if cmd.dst is .Some(d) { d } else { default_dst(src) }
-        return remux(src, dst, cmd)?
+        return remux(src, dst, cmd, now)?
     }
     print_usage()?
     -1
 }
 
 fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    dispatch_at(args, 1)?
+}
+
+fn dispatch_at(args: Vec<str>, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() <= 1 {
         print_usage()?
         return 255
@@ -523,7 +546,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { st
         print_usage()?
         return 255
     }
-    let code = run(parsed.cmd)?
+    let code = run_at(parsed.cmd, now)?
     app.pipeline.fold_exit(code)
 }
 
@@ -710,8 +733,12 @@ test "runtime args keep --regression in front of the paths" {
 
 /// Program entry.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let now = 1i64
+    provide { std.sys.Clock.Live } {
+        now = app.pipeline.corec_now()
+    }
     try {
-        dispatch(with_program_name(std.os.args()))?
+        dispatch_at(with_program_name(std.os.args()), now)?
     } catch {
         std.sys.IoError { .. } => 254,
     }
@@ -1028,6 +1055,54 @@ fn sha256_hex(data: [u8]) -> str {
     std.enc.hex_str(std.crypto.sha256(data))
 }
 
+/// First DateUTC (0x4461, 8-byte) in the head, as corec seconds.
+fn head_date_seconds(data: [u8]) -> i64 {
+    let i = 0u64
+    let limit = data.len()
+    if limit > 800 {
+        limit = 800
+    }
+    while i + 11 < limit {
+        if data[i] == 0x44u8 && data[i + 1] == 0x61u8 && data[i + 2] == 0x88u8 {
+            let ns = 0i64
+            let j = 0u64
+            while j < 8 {
+                ns = ns * 256 + data[i + 3 + j].to_i64()
+                j = j + 1
+            }
+            return ns / 1000000000i64
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn bytes_contain(data: [u8], text: str) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    if data.len() < text.len() {
+        return false
+    }
+    let i = 0u64
+    while i + text.len() <= data.len() {
+        let ok = true
+        let j = 0u64
+        while j < text.len() {
+            if data[i + j] != text.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
 fn regression_cmd(src: str, dst: str) -> Mkclean {
     let cmd = quiet_cmd(src, dst)
     cmd.regression = true
@@ -1051,9 +1126,28 @@ test "keep-cues reuses source cues and matches the C regression bytes" {
         assert !err.contains("Generating Cues from scratch")
         assert err.contains("Progress 2/3:")
         assert err.contains("Progress 11/3:")
+        // Cite: EndProgress, then ReduceSize(Cues), then ReduceSize(Tracks), then OptimizeCues.
+        assert err.contains("Progress 1/3: 100%\r\nThe CueRelativePosition element at 137598 is not part of profile 'matroska v2', skipping\r\n")
+        assert err.contains("The CodecDelay element at 491 is not part of profile 'matroska v2', skipping\r\nProgress 2/3:   1%")
         let out = std.sys.Fs.read(dst)?
         assert out.len() == 137743
         assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+/// Cite: mkclean.c ForcePosition on the first cluster before OptimizeCues.
+/// mkvmerge's source cluster is 4%; the seek estimate reports 2%.
+test "keep-cues mkvmerge progress uses the first-cluster estimate" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-mkvmerge-default.mkv")?
+        let dst = "/tmp/blood-issue37-keep-merge.mkv".clone()
+        let cmd = regression_cmd(src, dst.clone())
+        cmd.keep_cues = true
+        cmd.quiet = false
+        assert run(cmd)? == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Progress 2/3:   2%\r")
+        assert !err.contains("Progress 2/3:   4%")
     }
 }
 
@@ -1087,6 +1181,11 @@ test "live writes junk, drops cues, and matches C mkclean" {
         assert err.contains("Progress 1/2:")
         assert err.contains("Progress 2/2: 100%")
         assert !err.contains("Generating Cues from scratch")
+        // Cite: live ShowProgress uses the source cluster position, not the output offset.
+        assert err.contains("Progress 2/2:  21%")
+        assert err.contains("Progress 2/2:  31%")
+        assert !err.contains("Progress 2/2:  20%")
+        assert !err.contains("Progress 2/2:  30%")
         let out = std.sys.Fs.read(dst)?
         assert out.len() == 137266
         assert sha256_hex(out) == "2007ace0042e6b3c2cbd367a5d61092ae2c4ba8aa5e157d5c04576091a901937"
@@ -1183,6 +1282,92 @@ test "read-buffer 64 keeps the regression bytes" {
         assert out.len() == 137743
         assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
     }
+}
+
+/// Cite: mkclean.c ShowProgress, EndProgress, and `if (!Quiet)` status lines.
+/// `--quiet --regression` keeps the regression bytes and writes no stderr.
+test "quiet regression stderr is empty and bytes match" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-quiet.mkv".clone()
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--regression")
+        args.push("--quiet")
+        args.push(src)
+        args.push(dst.clone())
+        let code = dispatch(args)?
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137743
+        assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+/// Cite: mkclean.c MuxingApp, WritingApp, and GetTimeDate. The ffmpeg fixture
+/// has no DateUTC, so a non-regression run stores the current corec second.
+/// That date (and the Info CRC over it) is the only part that is not stable.
+test "non-regression writing app is mkclean 0.10.0" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-noreg.mkv".clone()
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--quiet")
+        args.push(src)
+        args.push(dst.clone())
+        let now = app.pipeline.corec_now()
+        let code = dispatch_at(args, now)?
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        let out = std.sys.Fs.read(dst)?
+        assert bytes_contain(out, "mkclean 0.10.0 from Lavf61.7.103")
+        assert bytes_contain(out, "libebml2 v0.21.3 + libmatroska2 v0.22.3")
+        assert !bytes_contain(out, "mkclean regression")
+        assert !bytes_contain(out, "libebml2 + libmatroska2")
+        assert out.len() == 137755
+        assert head_date_seconds(out) == now
+    }
+}
+
+/// Cite: mkclean.c BufStream_SetSize. A 4 KiB read and write buffer still
+/// produces the regression bytes.
+test "4 kib buffers keep the regression bytes" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = "/tmp/blood-issue37-buf4.mkv".clone()
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--regression")
+        args.push("--quiet")
+        args.push("--read-buffer")
+        args.push("4")
+        args.push("--write-buffer")
+        args.push("4")
+        args.push(src)
+        args.push(dst.clone())
+        let code = dispatch(args)?
+        assert code == 0
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137743
+        assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+/// Cite: mkclean.c buffer size is in KiB. A 1 KiB write buffer splits 2000 bytes
+/// into two chunks and a 64 KiB buffer keeps a short file in one chunk.
+test "write buffer chunk count follows kibibytes" {
+    assert app.pipeline.write_chunk_count(2000, 1) == 2
+    assert app.pipeline.write_chunk_count(1024, 1) == 1
+    assert app.pipeline.write_chunk_count(1025, 1) == 2
+    assert app.pipeline.write_chunk_count(0, 64) == 0
+    assert app.pipeline.write_chunk_count(65536, 64) == 1
+    assert app.pipeline.write_chunk_count(65537, 64) == 2
 }
 
 test "negative buffer size exits -8" {
