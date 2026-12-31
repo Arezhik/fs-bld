@@ -1893,19 +1893,44 @@ fn apply_lacing_flags(mut doc: ebml2.element.Document, tracks: corec.node.NodeId
 }
 
 /// Cite: mkclean.c InitCommonHeader. `fresh` is the TABLE_MARKER sentinel.
+/// `open` means the first frame is still the whole header and lives at
+/// `anchor_off` (plus `anchor_head` when a headerstrip prefix is in memory).
 struct CommonHeader {
     fresh: bool,
     bytes: Vec<u8>,
+    open: bool,
+    anchor_head: Vec<u8>,
+    anchor_disk: bool,
+    anchor_off: u64,
+    anchor_len: u64,
 }
 
 fn fresh_common_header() -> CommonHeader {
     let bytes: Vec<u8> = []
-    CommonHeader { fresh: true, bytes: bytes }
+    let anchor_head: Vec<u8> = []
+    CommonHeader {
+        fresh: true,
+        bytes: bytes,
+        open: false,
+        anchor_head: anchor_head,
+        anchor_disk: false,
+        anchor_off: 0,
+        anchor_len: 0,
+    }
 }
 
 fn blank_common_header() -> CommonHeader {
     let bytes: Vec<u8> = []
-    CommonHeader { fresh: false, bytes: bytes }
+    let anchor_head: Vec<u8> = []
+    CommonHeader {
+        fresh: false,
+        bytes: bytes,
+        open: false,
+        anchor_head: anchor_head,
+        anchor_disk: false,
+        anchor_off: 0,
+        anchor_len: 0,
+    }
 }
 
 /// Cite: mkclean.c ShrinkCommonHeader. An empty non-fresh header stays empty.
@@ -2256,10 +2281,428 @@ fn rewrite_track_blocks(mut doc: ebml2.element.Document, clusters: Vec<corec.nod
 }
 
 /// Cite: mkclean.c Optimize scan (~2373) and the per-track encoding switch (~2885).
-fn apply_track_compression(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, profile: u32, flags: Phase1Flags) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !flags.optimize && !flags.unoptimize {
+fn frame_logical_len(head: u64, disk: bool, disk_len: u64) -> u64 {
+    if disk {
+        head + disk_len
+    } else {
+        head
+    }
+}
+
+/// Read `n` logical frame bytes. A short file clamps the read instead of failing.
+fn read_logical(fd: std.os.Fd, file_len: u64, head: [u8], disk: bool, off: u64, disk_len: u64, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        let idx = at + i
+        if idx < head.len() {
+            out.push(head[idx])
+            i = i + 1
+            continue
+        }
+        if !disk {
+            break
+        }
+        let rel = idx - head.len()
+        if rel >= disk_len || off > file_len || off + rel >= file_len {
+            break
+        }
+        let room = file_len - (off + rel)
+        let want = n - i
+        let avail = disk_len - rel
+        if want > avail {
+            want = avail
+        }
+        if want > room {
+            want = room
+        }
+        if want == 0 {
+            break
+        }
+        let chunk = read_within(fd, off + rel, want, file_len)?
+        if chunk.len() == 0 {
+            break
+        }
+        let k = 0u64
+        while k < chunk.len() {
+            out.push(chunk[k])
+            k = k + 1
+        }
+        i = i + chunk.len()
+    }
+    out
+}
+
+fn prefix_equal(fd: std.os.Fd, file_len: u64, a_head: [u8], a_disk: bool, a_off: u64, a_len: u64, b_head: [u8], b_disk: bool, b_off: u64, b_len: u64) -> u64 needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    let la = frame_logical_len(a_head.len(), a_disk, a_len)
+    let lb = frame_logical_len(b_head.len(), b_disk, b_len)
+    let limit = if la < lb { la } else { lb }
+    let at = 0u64
+    while at < limit {
+        let n = 256u64
+        if n > limit - at {
+            n = limit - at
+        }
+        let ca = read_logical(fd, file_len, a_head, a_disk, a_off, a_len, at, n)?
+        let cb = read_logical(fd, file_len, b_head, b_disk, b_off, b_len, at, n)?
+        let m = if ca.len() < cb.len() { ca.len() } else { cb.len() }
+        let k = 0u64
+        while k < m {
+            if ca[k] != cb[k] {
+                return at + k
+            }
+            k = k + 1
+        }
+        if m < n {
+            return at + m
+        }
+        at = at + n
+    }
+    limit
+}
+
+fn take_prefix(fd: std.os.Fd, file_len: u64, head: [u8], disk: bool, off: u64, disk_len: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if n == 0 {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    read_logical(fd, file_len, head, disk, off, disk_len, 0, n)?
+}
+
+/// Cite: ShrinkCommonHeader. The first frame stays on disk until a later frame
+/// forces a shorter prefix, so a 0-byte common header never copies the frame.
+fn note_frame(mut header: CommonHeader, fd: std.os.Fd, file_len: u64, head: Vec<u8>, disk: bool, off: u64, disk_len: u64) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if !header.fresh && !header.open && header.bytes.len() == 0 {
         return
     }
+    if header.fresh {
+        header.fresh = false
+        header.open = true
+        header.anchor_head = head.clone()
+        header.anchor_disk = disk
+        header.anchor_off = off
+        header.anchor_len = disk_len
+        return
+    }
+    let equal = 0u64
+    let cur = 0u64
+    let a_head = header.anchor_head.clone()
+    let a_disk = header.anchor_disk
+    let a_off = header.anchor_off
+    let a_len = header.anchor_len
+    let stored = header.bytes.clone()
+    if header.open {
+        cur = frame_logical_len(a_head.len(), a_disk, a_len)
+        equal = prefix_equal(fd, file_len, a_head, a_disk, a_off, a_len, head, disk, off, disk_len)?
+    } else {
+        cur = stored.len()
+        equal = prefix_equal(fd, file_len, stored, false, 0, 0, head, disk, off, disk_len)?
+    }
+    if equal < cur {
+        if header.open {
+            header.bytes = take_prefix(fd, file_len, a_head, a_disk, a_off, a_len, equal)?
+            header.open = false
+            header.anchor_disk = false
+            header.anchor_len = 0
+            let empty: Vec<u8> = []
+            header.anchor_head = empty
+        } else {
+            header.bytes = copy_bytes(stored, 0, equal)
+        }
+    }
+}
+
+fn seal_open_header(mut header: CommonHeader, fd: std.os.Fd, file_len: u64) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if !header.open {
+        return
+    }
+    let a_head = header.anchor_head.clone()
+    let n = frame_logical_len(a_head.len(), header.anchor_disk, header.anchor_len)
+    header.bytes = take_prefix(fd, file_len, a_head, header.anchor_disk, header.anchor_off, header.anchor_len, n)?
+    header.open = false
+    header.anchor_disk = false
+    header.anchor_len = 0
+    let empty: Vec<u8> = []
+    header.anchor_head = empty
+}
+
+fn note_block_header(mut header: CommonHeader, doc: ebml2.element.Document, block_id: corec.node.NodeId, is_simple: bool, source_algo: i64, source_header: Vec<u8>, fd: std.os.Fd, file_len: u64) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    let body = ebml2.element.Document.body(doc, block_id)
+    if body.ext_on && body.data_size > body.bytes.len().to_i64() {
+        let peek_r = try view_block(doc, block_id, is_simple)
+        if peek_r is .Err(_) {
+            return
+        }
+        let .Ok(parsed) = peek_r else {
+            return
+        }
+        let count = matroska2.block.block_get_frame_count(parsed.clone())
+        let i = 0u64
+        while i < count {
+            if i >= parsed.disk_sizes.len() {
+                return
+            }
+            let sz_i = parsed.disk_sizes[i]
+            if sz_i < 0 {
+                return
+            }
+            let rel_r = try matroska2.block.block_frame_file_offset(parsed.clone(), i)
+            if rel_r is .Err(_) {
+                return
+            }
+            let .Ok(rel) = rel_r else {
+                return
+            }
+            let off = body.ext_off + rel
+            if source_algo == comp_headerstrip() && source_header.len() > 0 {
+                note_frame(mut header, fd, file_len, source_header.clone(), true, off, sz_i.to_u64())?
+            } else {
+                let empty: Vec<u8> = []
+                note_frame(mut header, fd, file_len, empty, true, off, sz_i.to_u64())?
+            }
+            i = i + 1
+        }
+        return
+    }
+    let frames = restored_frames(body.bytes.clone(), is_simple, source_algo, source_header.clone())
+    let i = 0u64
+    while i < frames.len() {
+        note_frame(mut header, fd, file_len, frames[i].clone(), false, 0, 0)?
+        i = i + 1
+    }
+}
+
+fn changed_payload(payload: [u8], is_simple: bool, source_algo: i64, source_header: Vec<u8>, dest_algo: i64, dest_header: Vec<u8>) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let plain = restored_frames(payload, is_simple, source_algo, source_header)
+    if plain.len() == 0 {
+        return empty
+    }
+    let next = encoded_frames(plain, dest_algo, dest_header)
+    if next.len() == 0 {
+        return empty
+    }
+    let rendered = render_replaced_frames(payload, is_simple, next)
+    if rendered.len() == 0 || payloads_equal(rendered, payload) {
+        return empty
+    }
+    rendered
+}
+
+fn plan_for(plans: Vec<TrackPlan>, number: u64) -> Option<TrackPlan> {
+    let i = 0u64
+    while i < plans.len() {
+        if plans[i].number == number {
+            return .Some(plans[i].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn assemble_payload(doc: ebml2.element.Document, id: corec.node.NodeId, fd: std.os.Fd, file_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    let body = ebml2.element.Document.body(doc, id)
+    if !(body.ext_on && body.data_size > body.bytes.len().to_i64()) {
+        return body.bytes.clone()
+    }
+    let have = body.bytes.len()
+    let n = (body.data_size - have.to_i64()).to_u64()
+    let off = body.ext_off + have
+    if off > file_len || n > file_len - off {
+        fail ebml2.parse.ParseError.PastEof
+    }
+    let tail = read_within(fd, off, n, file_len)?
+    let full = body.bytes.clone()
+    let i = 0u64
+    while i < tail.len() {
+        full.push(tail[i])
+        i = i + 1
+    }
+    full
+}
+
+fn forget_rewritten(mut doc: ebml2.element.Document, id: corec.node.NodeId, logical: i64) {
+    let body = ebml2.element.Document.body(doc, id)
+    let empty: Vec<u8> = []
+    body.bytes = empty
+    body.data_size = logical
+    body.ext_on = false
+    body.ext_off = 0
+    body.value_is_set = true
+    body.need_size_update = false
+    body.kind = ebml2.context.KIND_BINARY
+    ebml2.element.Document.set_body(mut doc, id, move body)
+}
+
+struct DiskSnap {
+    cluster: u64,
+    block: corec.node.NodeId,
+    prefix: Vec<u8>,
+    ext_on: bool,
+    ext_off: u64,
+    disk_size: i64,
+}
+
+fn payload_from_snap(snap: DiskSnap, fd: std.os.Fd, file_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if snap.ext_on && snap.disk_size > snap.prefix.len().to_i64() {
+        let have = snap.prefix.len()
+        let n = (snap.disk_size - have.to_i64()).to_u64()
+        let off = snap.ext_off + have
+        if off > file_len || n > file_len - off {
+            fail ebml2.parse.ParseError.PastEof
+        }
+        let tail = read_within(fd, off, n, file_len)?
+        let full = snap.prefix.clone()
+        let i = 0u64
+        while i < tail.len() {
+            full.push(tail[i])
+            i = i + 1
+        }
+        return full
+    }
+    snap.prefix.clone()
+}
+
+fn stage_cluster_rewrite(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, index: u64, plans: Vec<TrackPlan>, fd: std.os.Fd, file_len: u64, mut snaps: Vec<DiskSnap>) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if plans.len() == 0 {
+        return
+    }
+    for child in kids(doc, cluster) {
+        let eid = ebml2.element.Document.body(doc, child).ebml_id
+        let block_id = child
+        let is_simple = false
+        if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+            is_simple = true
+        } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+            if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                block_id = block
+            } else {
+                continue
+            }
+        } else {
+            continue
+        }
+        let payload = assemble_payload(doc, block_id, fd, file_len)?
+        let track_r = try matroska2.block.parse_block(payload.clone(), is_simple)
+        if track_r is .Err(_) {
+            continue
+        }
+        let .Ok(peek) = track_r else {
+            continue
+        }
+        let chosen = plan_for(plans.clone(), peek.track_number)
+        if chosen is .None {
+            continue
+        }
+        let .Some(plan) = chosen else {
+            continue
+        }
+        let rendered = changed_payload(payload.clone(), is_simple, plan.source_algo, plan.source_header.clone(), plan.dest_algo, plan.dest_header.clone())
+        if rendered.len() == 0 {
+            continue
+        }
+        let logical = rendered.len().to_i64()
+        let body = ebml2.element.Document.body(doc, block_id)
+        snaps.push(DiskSnap {
+            cluster: index,
+            block: block_id,
+            prefix: body.bytes.clone(),
+            ext_on: body.ext_on,
+            ext_off: body.ext_off,
+            disk_size: body.data_size,
+        })
+        ebml2.scalar.set_binary(mut doc, block_id, rendered)
+        ebml2.element.set_size_length(mut doc, block_id, 0)
+        forget_rewritten(mut doc, block_id, logical)
+    }
+}
+
+fn restore_cluster_rewrite(mut doc: ebml2.element.Document, index: u64, snaps: Vec<DiskSnap>, plans: Vec<TrackPlan>, fd: std.os.Fd, file_len: u64) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    let i = 0u64
+    while i < snaps.len() {
+        if snaps[i].cluster != index {
+            i = i + 1
+            continue
+        }
+        let snap = snaps[i].clone()
+        let payload = payload_from_snap(snap.clone(), fd, file_len)?
+        let is_simple = ebml2.element.Document.body(doc, snap.block).ebml_id == matroska2.schema.SIMPLE_BLOCK_ID
+        let track_r = try matroska2.block.parse_block(payload.clone(), is_simple)
+        if track_r is .Err(_) {
+            i = i + 1
+            continue
+        }
+        let .Ok(peek) = track_r else {
+            i = i + 1
+            continue
+        }
+        let chosen = plan_for(plans.clone(), peek.track_number)
+        if chosen is .None {
+            i = i + 1
+            continue
+        }
+        let .Some(plan) = chosen else {
+            i = i + 1
+            continue
+        }
+        let rendered = changed_payload(payload.clone(), is_simple, plan.source_algo, plan.source_header.clone(), plan.dest_algo, plan.dest_header.clone())
+        if rendered.len() == 0 {
+            i = i + 1
+            continue
+        }
+        ebml2.scalar.set_binary(mut doc, snap.block, rendered)
+        ebml2.element.set_size_length(mut doc, snap.block, 0)
+        i = i + 1
+    }
+}
+
+fn release_cluster_rewrite(mut doc: ebml2.element.Document, index: u64, snaps: Vec<DiskSnap>) {
+    let i = 0u64
+    while i < snaps.len() {
+        if snaps[i].cluster == index {
+            let id = snaps[i].block
+            let logical = ebml2.element.Document.body(doc, id).data_size
+            forget_rewritten(mut doc, id, logical)
+        }
+        i = i + 1
+    }
+}
+
+fn ensure_resident(mut doc: ebml2.element.Document, id: corec.node.NodeId, stream_on: bool, stream_path: str, file_len: u64) -> () needs { std.sys.Fs } fails { ebml2.parse.ParseError, std.sys.IoError } {
+    if !stream_on {
+        return
+    }
+    let body = ebml2.element.Document.body(doc, id)
+    if !(body.ext_on && body.data_size > body.bytes.len().to_i64()) {
+        return
+    }
+    let fd = std.sys.Fs.open(stream_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let have = body.bytes.len()
+    let n = (body.data_size - have.to_i64()).to_u64()
+    let off = body.ext_off + have
+    if off > file_len || n > file_len - off {
+        fail ebml2.parse.ParseError.PastEof
+    }
+    let tail = read_within(fd, off, n, file_len)?
+    let full = body.bytes.clone()
+    let i = 0u64
+    while i < tail.len() {
+        full.push(tail[i])
+        i = i + 1
+    }
+    ebml2.scalar.set_binary(mut doc, id, full)
+    let kept = ebml2.element.Document.body(doc, id)
+    kept.ext_on = false
+    ebml2.element.Document.set_body(mut doc, id, move kept)
+}
+
+fn apply_track_compression(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, profile: u32, flags: Phase1Flags, stream_on: bool, stream_path: str, stream_len: u64) -> Vec<TrackPlan> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ebml2.parse.ParseError } {
+    if !flags.optimize && !flags.unoptimize {
+        let empty: Vec<TrackPlan> = []
+        return empty
+    }
+    let plans: Vec<TrackPlan> = []
     let headers: Vec<CommonHeader> = []
     if flags.optimize && !flags.unoptimize {
         for track in kids(doc, tracks) {
@@ -2279,65 +2722,129 @@ fn apply_track_compression(mut doc: ebml2.element.Document, clusters: Vec<corec.
                 headers[number] = fresh_common_header()
             }
         }
-        let c = 0u64
-        while c < clusters.len() {
-            for child in kids(doc, clusters[c]) {
-                let eid = ebml2.element.Document.body(doc, child).ebml_id
-                let block_id = child
-                let is_simple = false
-                if eid == matroska2.schema.SIMPLE_BLOCK_ID {
-                    block_id = child
-                    is_simple = true
-                } else if eid == matroska2.schema.BLOCK_GROUP_ID {
-                    if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
-                        block_id = block
-                        is_simple = false
+        let used_stream = false
+        if stream_on {
+            let fd = std.sys.Fs.open(stream_path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            used_stream = true
+                let c = 0u64
+                while c < clusters.len() {
+                    for child in kids(doc, clusters[c]) {
+                        let eid = ebml2.element.Document.body(doc, child).ebml_id
+                        let block_id = child
+                        let is_simple = false
+                        if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+                            block_id = child
+                            is_simple = true
+                        } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                            if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                                block_id = block
+                                is_simple = false
+                            } else {
+                                continue
+                            }
+                        } else {
+                            continue
+                        }
+                        let peek_r = try view_block(doc, block_id, is_simple)
+                        if peek_r is .Err(_) {
+                            continue
+                        }
+                        let .Ok(peek) = peek_r else {
+                            continue
+                        }
+                        let number = peek.track_number
+                        if number >= headers.len() {
+                            continue
+                        }
+                        let track = track_node(doc, tracks, number)
+                        if track is .None {
+                            continue
+                        }
+                        let .Some(track_id) = track else {
+                            continue
+                        }
+                        if block_is_compressed(doc, track_id) {
+                            continue
+                        }
+                        let source_header = track_get_compression_header(doc, track_from(track_id))
+                        let source_algo = if source_header.len() > 0 { comp_headerstrip() } else { comp_none() }
+                        let slot = headers[number].clone()
+                        note_block_header(mut slot, doc, block_id, is_simple, source_algo, source_header, fd, stream_len)?
+                        headers[number] = slot
+                    }
+                    c = c + 1
+                }
+                let n = 0u64
+                while n < headers.len() {
+                    let slot = headers[n].clone()
+                    seal_open_header(mut slot, fd, stream_len)?
+                    clear_common_header(mut slot)
+                    headers[n] = slot
+                    n = n + 1
+                }
+        }
+        if !used_stream {
+            let c = 0u64
+            while c < clusters.len() {
+                for child in kids(doc, clusters[c]) {
+                    let eid = ebml2.element.Document.body(doc, child).ebml_id
+                    let block_id = child
+                    let is_simple = false
+                    if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+                        block_id = child
+                        is_simple = true
+                    } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+                        if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                            block_id = block
+                            is_simple = false
+                        } else {
+                            continue
+                        }
                     } else {
                         continue
                     }
-                } else {
-                    continue
+                    let payload = ebml2.element.Document.body(doc, block_id).bytes.clone()
+                    let peek_r = try matroska2.block.parse_block(payload.clone(), is_simple)
+                    if peek_r is .Err(_) {
+                        continue
+                    }
+                    let .Ok(peek) = peek_r else {
+                        continue
+                    }
+                    let number = peek.track_number
+                    if number >= headers.len() {
+                        continue
+                    }
+                    let track = track_node(doc, tracks, number)
+                    if track is .None {
+                        continue
+                    }
+                    let .Some(track_id) = track else {
+                        continue
+                    }
+                    if block_is_compressed(doc, track_id) {
+                        continue
+                    }
+                    let source_header = track_get_compression_header(doc, track_from(track_id))
+                    let source_algo = if source_header.len() > 0 { comp_headerstrip() } else { comp_none() }
+                    let frames = restored_frames(payload, is_simple, source_algo, source_header)
+                    if frames.len() == 0 {
+                        continue
+                    }
+                    let slot = headers[number].clone()
+                    shrink_common_header(mut slot, frames)
+                    headers[number] = slot
                 }
-                let payload = ebml2.element.Document.body(doc, block_id).bytes.clone()
-                let peek_r = try matroska2.block.parse_block(payload.clone(), is_simple)
-                if peek_r is .Err(_) {
-                    continue
-                }
-                let .Ok(peek) = peek_r else {
-                    continue
-                }
-                let number = peek.track_number
-                if number >= headers.len() {
-                    continue
-                }
-                let track = track_node(doc, tracks, number)
-                if track is .None {
-                    continue
-                }
-                let .Some(track_id) = track else {
-                    continue
-                }
-                if block_is_compressed(doc, track_id) {
-                    continue
-                }
-                let source_header = track_get_compression_header(doc, track_from(track_id))
-                let source_algo = if source_header.len() > 0 { comp_headerstrip() } else { comp_none() }
-                let frames = restored_frames(payload, is_simple, source_algo, source_header)
-                if frames.len() == 0 {
-                    continue
-                }
-                let slot = headers[number].clone()
-                shrink_common_header(mut slot, frames)
-                headers[number] = slot
+                c = c + 1
             }
-            c = c + 1
-        }
-        let n = 0u64
-        while n < headers.len() {
-            let slot = headers[n].clone()
-            clear_common_header(mut slot)
-            headers[n] = slot
-            n = n + 1
+            let n = 0u64
+            while n < headers.len() {
+                let slot = headers[n].clone()
+                clear_common_header(mut slot)
+                headers[n] = slot
+                n = n + 1
+            }
         }
     }
     for track in kids(doc, tracks) {
@@ -2360,15 +2867,48 @@ fn apply_track_compression(mut doc: ebml2.element.Document, clusters: Vec<corec.
             let _had = track_set_compression_algo(mut doc, track_from(track), dest_scope, profile, comp_zlib())
             let mut_track = track_from(track)
             track_sync_codec_private(mut doc, mut mut_track, profile)
-            rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_zlib(), copy_payload([]))
+            if stream_on {
+                let empty: Vec<u8> = []
+                plans.push(TrackPlan {
+                    number: number,
+                    source_algo: existing,
+                    source_header: source_header.clone(),
+                    dest_algo: comp_zlib(),
+                    dest_header: empty,
+                })
+            } else {
+                rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_zlib(), copy_payload([]))
+            }
         } else if dest == comp_headerstrip() {
             let _had = track_set_compression_header(mut doc, track_from(track), dest_header.clone(), profile)
-            rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_headerstrip(), dest_header)
+            if stream_on {
+                plans.push(TrackPlan {
+                    number: number,
+                    source_algo: existing,
+                    source_header: source_header.clone(),
+                    dest_algo: comp_headerstrip(),
+                    dest_header: dest_header.clone(),
+                })
+            } else {
+                rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_headerstrip(), dest_header)
+            }
         } else if existing != comp_none() || find_id(doc, track, matroska2.schema.CONTENT_ENCODINGS_ID) is .Some(_) {
             let _had = track_set_compression_none(mut doc, track_from(track))
-            rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_none(), copy_payload([]))
+            if stream_on {
+                let empty: Vec<u8> = []
+                plans.push(TrackPlan {
+                    number: number,
+                    source_algo: existing,
+                    source_header: source_header.clone(),
+                    dest_algo: comp_none(),
+                    dest_header: empty,
+                })
+            } else {
+                rewrite_track_blocks(mut doc, clusters.clone(), number, existing, source_header, comp_none(), copy_payload([]))
+            }
         }
     }
+    plans
 }
 
 fn main_track_number(doc: ebml2.element.Document, tracks: corec.node.NodeId) -> Option<u64> {
@@ -3895,7 +4435,7 @@ fn place_remux_block(mut doc: ebml2.element.Document, cluster: corec.node.NodeId
 /// Cite: mkclean.c Remux cluster rebuild (~2432). A laced A_AAC block that
 /// crosses the next cluster is split on 1024-sample frames. Vorbis durations
 /// stay deferred (#47), so those laced blocks stay whole for a later cluster.
-fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, read_scale: i64, write_scale: i64, quiet: bool, reg: ebml2.context.Registry, profile: u32, unsafe: bool) -> RemuxResult needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, tracks: corec.node.NodeId, read_scale: i64, write_scale: i64, quiet: bool, reg: ebml2.context.Registry, profile: u32, unsafe: bool, stream_on: bool, stream_path: str, stream_len: u64) -> RemuxResult needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ebml2.parse.ParseError } {
     if !quiet {
         write_err("Remuxing...\r\n")?
     }
@@ -3907,7 +4447,7 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
             let eid = ebml2.element.Document.body(doc, child).ebml_id
             if eid == matroska2.schema.SIMPLE_BLOCK_ID {
                 let parsed = try {
-                    matroska2.block.parse_block(ebml2.element.Document.body(doc, child).bytes.clone(), true)?
+                    view_block(doc, child, true)?
                 } catch {
                     u => continue,
                 }
@@ -3926,7 +4466,7 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
             } else if eid == matroska2.schema.BLOCK_GROUP_ID {
                 if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
                     let parsed = try {
-                        matroska2.block.parse_block(ebml2.element.Document.body(doc, block).bytes.clone(), false)?
+                        view_block(doc, block, false)?
                     } catch {
                         u => continue,
                     }
@@ -4088,6 +4628,7 @@ fn rebuild_remux(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeI
                         if take == item.frame_start {
                             break
                         }
+                        let _ready = ensure_resident(mut doc, item.block, stream_on, stream_path.clone(), stream_len)?
                         let placed = place_aac_slice(mut doc, cluster, item.clone(), item.frame_start, take, cluster_ns, write_scale, dur, mut stamps)?
                         if placed != 0 {
                             return RemuxResult { code: placed, clusters: made, stamps: stamps.clone() }
@@ -4156,6 +4697,18 @@ struct ParseState {
     total_size: i64,
     original_segment_data: i64,
     phases: i32,
+    stream_on: bool,
+    stream_path: str,
+    stream_len: u64,
+}
+
+/// Per-track compression applied one cluster at a time while streaming.
+struct TrackPlan {
+    number: u64,
+    source_algo: i64,
+    source_header: Vec<u8>,
+    dest_algo: i64,
+    dest_header: Vec<u8>,
 }
 
 struct Prepared {
@@ -4177,6 +4730,8 @@ struct Prepared {
     phases: i32,
     out_head: corec.node.NodeId,
     head_full: i64,
+    plans: Vec<TrackPlan>,
+    stream_len: u64,
 }
 
 fn zero_node() -> corec.node.NodeId {
@@ -4204,6 +4759,9 @@ fn stop_parse(code: i32) -> ParseState {
         total_size: 0,
         original_segment_data: 0,
         phases: 0,
+        stream_on: false,
+        stream_path: "",
+        stream_len: 0,
     }
 }
 
@@ -4217,6 +4775,7 @@ fn stop_parse_fallback() -> ParseState {
 fn stop_prepared(code: i32) -> Prepared {
     let refs: Vec<CueRef> = []
     let clusters: Vec<corec.node.NodeId> = []
+    let plans: Vec<TrackPlan> = []
     Prepared {
         stop: true,
         code: code,
@@ -4236,6 +4795,8 @@ fn stop_prepared(code: i32) -> Prepared {
         phases: 0,
         out_head: zero_node(),
         head_full: 0,
+        plans: plans,
+        stream_len: 0,
     }
 }
 
@@ -4273,13 +4834,9 @@ fn crc_feed(crc: u32, data: [u8]) -> u32 {
 }
 
 fn streaming_eligible(flags: Phase1Flags) -> bool {
-    if flags.optimize || flags.unoptimize || flags.remux_flag || flags.alt_3d {
-        return false
-    }
-    if flags.comp_algo >= 0 {
-        return false
-    }
-    if flags.doctype == 4 {
+    // Every mode streams. A doctype outside 0..7 cannot occur; the read keeps
+    // the argument live for the compiler.
+    if flags.doctype < 0 && flags.doctype > 7 {
         return false
     }
     true
@@ -5031,10 +5588,13 @@ fn parse_bytes(data: [u8], flags: Phase1Flags) -> ParseState needs { std.sys.Std
         total_size: total_size,
         original_segment_data: original_segment_data,
         phases: phases,
+        stream_on: false,
+        stream_path: "",
+        stream_len: 0,
     }
 }
 
-fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
     if state.stop {
         return stop_prepared(state.code)
     }
@@ -5053,6 +5613,9 @@ fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio } fails
     let total_size = state.total_size
     let original_segment_data = state.original_segment_data
     let phases = state.phases
+    let stream_on = state.stream_on
+    let stream_path = state.stream_path
+    let stream_len = state.stream_len
     end_progress(1, phases, flags.quiet)?
     if info is .None {
         write_err("The source Segment has no Segment Info section\r\n")?
@@ -5148,6 +5711,7 @@ fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio } fails
     }
     let laced: Vec<bool> = []
     let cue_stamps: Vec<CueStamp> = []
+    let plans: Vec<TrackPlan> = []
     if tracks is .Some(track_id) {
         let simple = reject_simple_blocks(doc, clusters.clone(), profile)?
         if simple != 0 {
@@ -5160,7 +5724,7 @@ fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio } fails
             write_err("Optimizing...\r\n")?
         }
         if flags.remux_flag {
-            let rebuilt = rebuild_remux(mut doc, clusters.clone(), track_id, old_scale.to_i64(), scale.to_i64(), flags.quiet, reg, profile, flags.unsafe)?
+            let rebuilt = rebuild_remux(mut doc, clusters.clone(), track_id, old_scale.to_i64(), scale.to_i64(), flags.quiet, reg, profile, flags.unsafe, stream_on, stream_path.clone(), stream_len)?
             if rebuilt.code == 1 {
                 return stop_prepared(0)
             }
@@ -5174,7 +5738,7 @@ fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio } fails
                 source_cues = .None
             }
         }
-        apply_track_compression(mut doc, clusters.clone(), track_id, profile, flags)?
+        plans = apply_track_compression(mut doc, clusters.clone(), track_id, profile, flags, stream_on, stream_path.clone(), stream_len)?
     } else {
         let i = 0
         while i < clusters.len() {
@@ -5278,6 +5842,8 @@ fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio } fails
         phases: phases,
         out_head: out_head,
         head_full: head_full,
+        plans: move plans,
+        stream_len: stream_len,
     }
 }
 
@@ -5301,6 +5867,8 @@ fn render_prepared(move prep: Prepared, dst_name: str) -> RemuxOutput needs { st
     let phases = prep.phases
     let out_head = prep.out_head
     let head_full = prep.head_full
+    let _plans = prep.plans
+    let _stream_len = prep.stream_len
     let stream = corec.stream.MemStream.new()
     render_to(mut doc, out_head, mut stream, true)?
     let segment_data_size = 0i64
@@ -5485,7 +6053,7 @@ fn render_prepared(move prep: Prepared, dst_name: str) -> RemuxOutput needs { st
     RemuxOutput { code: 0, bytes: corec.stream.MemStream.into_bytes(move stream) }
 }
 
-fn render_prepared_file(move prep: Prepared, dst_name: str, src_fd: std.os.Fd, dst_fd: std.os.Fd, chunk: u64) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError } {
+fn render_prepared_file(move prep: Prepared, dst_name: str, src_fd: std.os.Fd, dst_fd: std.os.Fd, chunk: u64) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError, ebml2.scalar.ScalarError, ebml2.parse.ParseError } {
     if prep.stop {
         return
     }
@@ -5505,6 +6073,8 @@ fn render_prepared_file(move prep: Prepared, dst_name: str, src_fd: std.os.Fd, d
     let phases = prep.phases
     let out_head = prep.out_head
     let head_full = prep.head_full
+    let plans = prep.plans
+    let stream_len = prep.stream_len
     let sink = ByteSink { crc_on: false, crc: 0, write_on: true, at: 0 }
     emit_node(mut doc, out_head, true, src_fd, dst_fd, mut sink, chunk)?
     let segment_data_size = 0i64
@@ -5546,6 +6116,14 @@ fn render_prepared_file(move prep: Prepared, dst_name: str, src_fd: std.os.Fd, d
         }
         if cues_id is .Some(cid) {
             retarget_cues_after_growth(mut doc, cid, clusters.clone(), old_cluster_sizes.clone())
+        }
+    }
+    let snaps: Vec<DiskSnap> = []
+    if plans.len() > 0 {
+        let stage_i = 0u64
+        while stage_i < clusters.len() {
+            stage_cluster_rewrite(mut doc, clusters[stage_i], stage_i, plans.clone(), src_fd, stream_len, mut snaps)?
+            stage_i = stage_i + 1
         }
     }
     if flags.live {
@@ -5654,7 +6232,13 @@ fn render_prepared_file(move prep: Prepared, dst_name: str, src_fd: std.os.Fd, d
             }
             note_i = note_i + 1
         }
+        if plans.len() > 0 {
+            restore_cluster_rewrite(mut doc, i, snaps.clone(), plans.clone(), src_fd, stream_len)?
+        }
         emit_node(mut doc, clusters[i], false, src_fd, dst_fd, mut sink, chunk)?
+        if plans.len() > 0 {
+            release_cluster_rewrite(mut doc, i, snaps.clone())
+        }
         i = i + 1
     }
     end_progress(phases, phases, flags.quiet)?
@@ -5690,7 +6274,7 @@ fn render_prepared_file(move prep: Prepared, dst_name: str, src_fd: std.os.Fd, d
     }
 }
 
-fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs { std.sys.Stdio } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
+fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ebml2.parse.ParseError, ebml2.scalar.ScalarError, ebml2.render.RenderError, ebml2.vint.VintError, ebml2.master.MasterError } {
     let parsed = parse_bytes(data, flags)?
     if parsed.stop {
         return RemuxOutput { code: parsed.code, bytes: [] }
@@ -5878,9 +6462,6 @@ fn parse_fd(fd: std.os.Fd, file_len: u64, flags: Phase1Flags) -> ParseState need
     if gate.stop {
         return stop_parse(gate.code)
     }
-    if gate.profile == matroska2.schema.PROFILE_WEBM {
-        return stop_parse_fallback()
-    }
     let flags = gate.flags
     let profile = gate.profile
     let src_profile = gate.src_profile
@@ -6019,6 +6600,9 @@ fn parse_fd(fd: std.os.Fd, file_len: u64, flags: Phase1Flags) -> ParseState need
         total_size: total_size,
         original_segment_data: original_segment_data,
         phases: phases,
+        stream_on: true,
+        stream_path: "",
+        stream_len: file_len,
     }
 }
 
@@ -6039,19 +6623,6 @@ fn run_remux_stream(src: str, dst: str, flags: Phase1Flags, read_kib: i64, write
             write_err(could_not_open(src, "reading"))?
             return -2
         },
-    }
-    let webm = try {
-        peek_webm(src_fd, file_len)?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Fs.close_quiet(move src_fd)
-            write_err(could_not_open(src, "reading"))?
-            return -2
-        },
-    }
-    if webm {
-        std.sys.Fs.close_quiet(move src_fd)
-        return run_remux_memory(src, dst, flags, read_kib, write_kib)?
     }
     let opened = try {
         std.sys.Fs.write(dst, [])?
@@ -6104,6 +6675,9 @@ fn run_remux_stream(src: str, dst: str, flags: Phase1Flags, read_kib: i64, write
         set_output_mode(dst)?
         return parsed.code
     }
+    // The scan and AAC hydration reopen the source by path. parse_fd cannot
+    // store the linear fd, so the path is filled here before prepare_doc.
+    parsed.stream_path = src.clone()
     let prep = try {
         prepare_doc(move parsed)?
     } catch {
@@ -6411,7 +6985,7 @@ const UNKNOWN_SEG_CLUSTER8_HEX: str = "1a45dfa3934282886d6174726f736b61428781024
 const NO_TRACKS_HEX: str = "1a45dfa3934282886d6174726f736b614287810242858102185380679a1549a966952ad7b1830f42404d80844c6176665741844c617666"
 
 test "multi-byte sizes remux to one file and an unknown cluster stays unknown" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         let known = transform(hex_bytes(VINT1_HEX), "out.mkv", flags)?
         let wide = transform(hex_bytes(VINT8_HEX), "out.mkv", flags)?
@@ -6430,7 +7004,7 @@ test "multi-byte sizes remux to one file and an unknown cluster stays unknown" {
 }
 
 test "unknown-size segment and cluster still remux" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         let out = transform(hex_bytes(UNKNOWN_SEG_CLUSTER8_HEX), "out.mkv", flags)?
         assert out.code == 0
@@ -6442,7 +7016,7 @@ test "unknown-size segment and cluster still remux" {
 }
 
 test "unknown-size segment write progress uses the output offset" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(hex_bytes(UNKNOWN_SEG_CLUSTER8_HEX), "out.mkv", edge_flags(false))?
         assert out.code == 0
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -6452,7 +7026,7 @@ test "unknown-size segment write progress uses the output offset" {
 }
 
 test "missing tracks without clusters warns and keeps the output" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(hex_bytes(NO_TRACKS_HEX), "chapter.mkv", edge_flags(false))?
         assert out.code == 0
         assert out.bytes.len() > 0
@@ -6464,7 +7038,7 @@ test "missing tracks without clusters warns and keeps the output" {
 }
 
 test "a cluster size past eof but inside the segment keeps complete children" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         let whole = hex_bytes(VINT1_HEX)
         let cut = whole.clone()
@@ -6487,7 +7061,7 @@ test "a cluster size past eof but inside the segment keeps complete children" {
 }
 
 test "a cluster size past the segment is dropped" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         let whole = hex_bytes(VINT1_HEX)
         let cut = whole.clone()
@@ -6631,7 +7205,7 @@ fn segment_size_matches_file(bytes: [u8]) -> bool {
 }
 
 test "duplicate cluster timestamps warn with C's nanosecond message" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(three_cluster_mkv(100, 100, 500), "out.mkv", edge_flags(false))?
         assert out.code == 0
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -6641,7 +7215,7 @@ test "duplicate cluster timestamps warn with C's nanosecond message" {
 }
 
 test "timestamp 255 growing to 256 keeps the segment size consistent" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(three_cluster_mkv(255, 255, 500), "out.mkv", edge_flags(false))?
         assert out.code == 0
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -6651,7 +7225,7 @@ test "timestamp 255 growing to 256 keeps the segment size consistent" {
 }
 
 test "keep-cues multi-track cue point does not keep a stale cluster position" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         flags.keep_cues = true
         let out = transform(multi_track_cue_mkv(), "out.mkv", flags)?
@@ -6756,7 +7330,7 @@ fn f64_96000() -> Vec<u8> {
 /// Cite: mkclean --optimize on a subtitle track. ContentEncodings data is 6 bytes
 /// when ContentEncodingScope 1 is left at its schema default.
 test "optimize subtitle omits default ContentEncodingScope" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         flags.optimize = true
         let blocks: Vec<Vec<u8>> = []
@@ -6772,7 +7346,7 @@ test "optimize subtitle omits default ContentEncodingScope" {
 }
 
 test "output sampling frequency matches across float widths and the 8000 default" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         let out_id: [u8] = [0x78u8, 0xB5u8]
         let wide = audio_box(move f64_48000(), true, move f32_48000(), true)
@@ -6800,7 +7374,7 @@ test "output sampling frequency matches across float widths and the 8000 default
 }
 
 test "zero sampling frequency drops a non-vorbis track and its blocks" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(false)
         let bad = audio_box(move zero_f64(), true, move hex_bytes(""), false)
         let good = audio_box(move f64_48000(), true, move hex_bytes(""), false)
@@ -6822,7 +7396,7 @@ test "zero sampling frequency drops a non-vorbis track and its blocks" {
 }
 
 test "zero sampling frequency keeps vorbis and warns with its codec id" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(false)
         let audio = audio_box(move zero_f64(), true, move hex_bytes(""), false)
         let entries = track_shell(1, 1, 2, "415f564f52424953", move audio)
@@ -6837,7 +7411,7 @@ test "zero sampling frequency keeps vorbis and warns with its codec id" {
 }
 
 test "zero sampling frequency on the only track exits -19" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(false)
         let audio = audio_box(move zero_f64(), true, move hex_bytes(""), false)
         let entries = track_shell(1, 1, 2, "415f414143", move audio)
@@ -6852,7 +7426,7 @@ test "zero sampling frequency on the only track exits -19" {
 }
 
 test "matching old stereo eyes become one combined track" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(false)
         let left = video_eye(16, 16, 2)
         let right = video_eye(32, 8, 1)
@@ -6875,7 +7449,7 @@ test "matching old stereo eyes become one combined track" {
 }
 
 test "an unmatched old stereo eye warns with the missing side" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(false)
         let left = video_eye(16, 16, 2)
         let entries = track_shell(1, 10, 1, "565f565038", move left)
@@ -6961,7 +7535,7 @@ fn broken_tags() -> Vec<u8> {
 }
 
 test "ebml read version 3 is not supported" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(ebml_read_version_3(), "out.mkv", edge_flags(false))?
         assert out.code == -5
         assert fold_exit(out.code) == 251
@@ -6971,7 +7545,7 @@ test "ebml read version 3 is not supported" {
 }
 
 test "edition entry without chapter atom drops chapters" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(level1_file(move broken_chapters()), "out.mkv", edge_flags(false))?
         assert out.code == 0
         assert segment_size_matches_file(out.bytes)
@@ -6983,7 +7557,7 @@ test "edition entry without chapter atom drops chapters" {
 }
 
 test "quiet mode still drops a chapters section that misses chapter atom" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(level1_file(move broken_chapters()), "out.mkv", edge_flags(true))?
         assert out.code == 0
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -6994,7 +7568,7 @@ test "quiet mode still drops a chapters section that misses chapter atom" {
 }
 
 test "attached file without a name drops attachments" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(level1_file(move broken_attachments()), "out.mkv", edge_flags(false))?
         assert out.code == 0
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -7005,7 +7579,7 @@ test "attached file without a name drops attachments" {
 }
 
 test "tag without a simple tag drops tags" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let out = transform(level1_file(move broken_tags()), "out.mkv", edge_flags(false))?
         assert out.code == 0
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -7016,7 +7590,7 @@ test "tag without a simple tag drops tags" {
 }
 
 test "remux cue time keeps the presentation timestamp" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
         let flags = edge_flags(true)
         flags.remux_flag = true
         let out = transform(bframe_cue_mkv(), "out.mkv", flags)?
@@ -7148,32 +7722,64 @@ fn stream_matches(data: [u8], flags: Phase1Flags, read_kib: i64, write_kib: i64)
     0 - 1
 }
 
-test "streaming stays off for rewrite modes" {
+test "streaming stays on for rewrite modes" {
     let plain = quiet_regression_flags()
     assert streaming_eligible(plain)
     let opt = quiet_regression_flags()
     opt.optimize = true
-    assert streaming_eligible(opt) == false
+    assert streaming_eligible(opt)
     let unopt = quiet_regression_flags()
     unopt.unoptimize = true
-    assert streaming_eligible(unopt) == false
+    assert streaming_eligible(unopt)
     let remux = quiet_regression_flags()
     remux.remux_flag = true
-    assert streaming_eligible(remux) == false
+    assert streaming_eligible(remux)
     let alt = quiet_regression_flags()
     alt.alt_3d = true
-    assert streaming_eligible(alt) == false
+    assert streaming_eligible(alt)
     let comp = quiet_regression_flags()
     comp.comp_algo = 0
-    assert streaming_eligible(comp) == false
+    assert streaming_eligible(comp)
     let webm = quiet_regression_flags()
     webm.doctype = 4
-    assert streaming_eligible(webm) == false
+    assert streaming_eligible(webm)
     let live = quiet_regression_flags()
     live.keep_cues = true
     live.unsafe = true
     live.live = true
     assert streaming_eligible(live)
+}
+
+test "streaming optimize remux compalgo and webm match the memory bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let data = streaming_fixture()
+        let opt = quiet_regression_flags()
+        opt.optimize = true
+        assert stream_matches(data.clone(), opt, 4, 4)? == 0 - 1
+        let unopt = quiet_regression_flags()
+        unopt.unoptimize = true
+        assert stream_matches(data.clone(), unopt, 4, 4)? == 0 - 1
+        let remux = quiet_regression_flags()
+        remux.remux_flag = true
+        assert stream_matches(data.clone(), remux, 4, 4)? == 0 - 1
+        let both = quiet_regression_flags()
+        both.optimize = true
+        both.remux_flag = true
+        assert stream_matches(data.clone(), both, 4, 4)? == 0 - 1
+        let comp = quiet_regression_flags()
+        comp.comp_algo = 0
+        assert stream_matches(data.clone(), comp, 4, 4)? == 0 - 1
+        let webm = quiet_regression_flags()
+        webm.doctype = 4
+        assert stream_matches(data.clone(), webm, 4, 4)? == 0 - 1
+        let alt = quiet_regression_flags()
+        alt.alt_3d = true
+        alt.alt_track = 1
+        assert stream_matches(data.clone(), alt, 4, 4)? == 0 - 1
+        let cut = copy_bytes(data, 0, data.len() - 30)
+        assert stream_matches(cut.clone(), opt, 4, 4)? == 0 - 1
+        assert stream_matches(cut.clone(), remux, 4, 4)? == 0 - 1
+    }
 }
 
 test "streaming default keep-cues unsafe and live match the memory bytes" {

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Peak RSS of default mkclean stays bounded as the input grows.
+"""Peak RSS of mkclean stays bounded as the input grows.
 
-Stage 5a (#69): default / --keep-cues / --unsafe / --live must stream cluster
-payloads. This test builds two Matroska files at runtime (nothing is committed)
-and compares Maximum resident set size. The in-memory remux grows with the
-file; the streaming remux does not.
+Stage 5a (#69): default / --keep-cues / --unsafe / --live stream cluster
+payloads. Stage 5b: --optimize and --remux do too. This test builds two
+Matroska files at runtime (nothing is committed) and compares Maximum resident
+set size. The in-memory remux grows with the file; the streaming remux does not.
 """
 
 from __future__ import annotations
@@ -84,22 +84,24 @@ def ensure_app() -> None:
         subprocess.run(["blood", "build"], cwd=REPO / "blood-mkclean", check=True)
 
 
-def peak_rss_kb(src: Path, dst: Path) -> tuple[int, int]:
+def peak_rss_kb(src: Path, dst: Path, extra: list[str] | None = None) -> tuple[int, int]:
     """Return (exit code, maximum resident set size in KiB)."""
+    cmd = [
+        str(TIME),
+        "-v",
+        str(APP),
+        "--regression",
+        "--quiet",
+        "--read-buffer",
+        "64",
+        "--write-buffer",
+        "64",
+    ]
+    if extra:
+        cmd.extend(extra)
+    cmd.extend([str(src), str(dst)])
     proc = subprocess.run(
-        [
-            str(TIME),
-            "-v",
-            str(APP),
-            "--regression",
-            "--quiet",
-            "--read-buffer",
-            "64",
-            "--write-buffer",
-            "64",
-            str(src),
-            str(dst),
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -115,7 +117,7 @@ def peak_rss_kb(src: Path, dst: Path) -> tuple[int, int]:
 
 
 class StreamingRssTest(unittest.TestCase):
-    def test_rss_growth_stays_below_file_growth(self) -> None:
+    def _assert_bounded(self, extra: list[str] | None) -> None:
         if not sys.platform.startswith("linux"):
             self.skipTest("peak RSS is measured with GNU time on Linux")
         if not TIME.is_file():
@@ -131,10 +133,10 @@ class StreamingRssTest(unittest.TestCase):
             big_out = root / "big-out.mkv"
             small_in.write_bytes(make_mkv(small))
             big_in.write_bytes(make_mkv(big))
-            code_small, rss_small = peak_rss_kb(small_in, small_out)
-            code_big, rss_big = peak_rss_kb(big_in, big_out)
-            self.assertEqual(code_small, 0)
-            self.assertEqual(code_big, 0)
+            code_small, rss_small = peak_rss_kb(small_in, small_out, extra)
+            code_big, rss_big = peak_rss_kb(big_in, big_out, extra)
+            self.assertEqual(code_small, 0, extra)
+            self.assertEqual(code_big, 0, extra)
             self.assertTrue(small_out.is_file())
             self.assertTrue(big_out.is_file())
             file_delta_kb = (big_in.stat().st_size - small_in.stat().st_size) / 1024
@@ -145,8 +147,17 @@ class StreamingRssTest(unittest.TestCase):
                 rss_delta,
                 0.75 * file_delta_kb,
                 f"rss {rss_small} -> {rss_big} KiB (delta {rss_delta}) "
-                f"for a {file_delta_kb:.0f} KiB file increase",
+                f"for a {file_delta_kb:.0f} KiB file increase flags={extra}",
             )
+
+    def test_rss_growth_stays_below_file_growth(self) -> None:
+        self._assert_bounded(None)
+
+    def test_optimize_rss_growth_stays_below_file_growth(self) -> None:
+        self._assert_bounded(["--optimize"])
+
+    def test_remux_rss_growth_stays_below_file_growth(self) -> None:
+        self._assert_bounded(["--remux"])
 
 
 if __name__ == "__main__":
