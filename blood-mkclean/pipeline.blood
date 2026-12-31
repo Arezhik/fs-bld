@@ -22,6 +22,10 @@ const EXTRA_SEEK_SPACE: i64 = 22
 const MIN_TIMESTAMP_SCALE: u64 = 100000
 const CUE_GAP_NS: i64 = 800000000
 const INVALID_TS: i64 = 9223372036854775807
+/// Cite: mkclean.c LinkClusters live offset and WriteJunk(Output, 134).
+const LIVE_TIMESTAMP_OFFSET: i64 = 12345
+const LIVE_JUNK_BYTES: u64 = 134
+const LIVE_JUNK_BYTE: u8 = 0x0A
 
 fn digit(d: u8) -> str {
     let chars = "0123456789"
@@ -1170,6 +1174,162 @@ fn set_prev_size(mut doc: ebml2.element.Document, cluster: corec.node.NodeId, pr
     add_child(mut doc, cluster, prev)
 }
 
+fn format_cue_seconds(ns: i64) -> str {
+    let neg = ns < 0
+    let v = if neg { 0 - ns } else { ns }
+    let sec = v / 1000000000
+    let frac = v % 1000000000
+    let ms = (frac + 500000) / 1000000
+    if ms >= 1000 {
+        sec = sec + 1
+        ms = ms - 1000
+    }
+    let out = if neg { "-".clone() } else { "".clone() }
+    out.push(i64_dec(sec))
+    out.push(".")
+    if ms < 100 {
+        out.push("0")
+    }
+    if ms < 10 {
+        out.push("0")
+    }
+    out.push(i64_dec(ms))
+    out
+}
+
+fn block_matches_cue(doc: ebml2.element.Document, cluster: corec.node.NodeId, block: corec.node.NodeId, is_simple: bool, track: u64, stamp_ns: i64, scale: i64) -> bool {
+    if block_track(doc, block, is_simple) != track {
+        return false
+    }
+    let raw = child_uint(doc, cluster, matroska2.schema.TIMESTAMP_ID)?? 0
+    let local = block_local_ts(doc, block, is_simple)
+    (raw.to_i64() + local) * scale == stamp_ns
+}
+
+fn cluster_has_cue_block(doc: ebml2.element.Document, cluster: corec.node.NodeId, track: u64, stamp_ns: i64, scale: i64) -> bool {
+    for child in kids(doc, cluster) {
+        let eid = ebml2.element.Document.body(doc, child).ebml_id
+        if eid == matroska2.schema.SIMPLE_BLOCK_ID {
+            if block_matches_cue(doc, cluster, child, true, track, stamp_ns, scale) {
+                return true
+            }
+        } else if eid == matroska2.schema.BLOCK_GROUP_ID {
+            if find_id(doc, child, matroska2.schema.BLOCK_ID) is .Some(block) {
+                if block_matches_cue(doc, cluster, block, false, track, stamp_ns, scale) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Cite: LinkCueCluster and OptimizeCues when the cues were kept, not created.
+/// Each cue increments the phase, then EndProgress runs before the clusters settle.
+fn link_kept_cues(mut doc: ebml2.element.Document, cues: corec.node.NodeId, clusters: Vec<corec.node.NodeId>, scale: u64, total_size: i64, phases: i32, quiet: bool) -> Vec<CueRef> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let refs: Vec<CueRef> = []
+    let phase = 1i32
+    let start = 0u64
+    let have_start = false
+    let points = kids(doc, cues)
+    for point in points {
+        if ebml2.element.Document.body(doc, point).ebml_id != matroska2.schema.CUE_POINT_ID {
+            continue
+        }
+        phase = phase + 1
+        let track_i = matroska2.cues.cue_track_num(doc, point)
+        let track = if track_i < 0 { 0u64 } else { track_i.to_u64() }
+        let stamp = matroska2.cues.cue_timestamp(doc, point, scale)
+        let found = 0u64
+        let got = false
+        if have_start {
+            let left = 7u64
+            let idx = start
+            while left > 0 && idx < clusters.len() {
+                if cluster_has_cue_block(doc, clusters[idx], track, stamp, scale.to_i64()) {
+                    found = idx
+                    got = true
+                    break
+                }
+                idx = idx + 1
+                left = left - 1
+            }
+        }
+        if !got {
+            let idx = 0u64
+            while idx < clusters.len() {
+                if cluster_has_cue_block(doc, clusters[idx], track, stamp, scale.to_i64()) {
+                    found = idx
+                    got = true
+                    break
+                }
+                idx = idx + 1
+            }
+        }
+        if got {
+            show_progress(phase, phases, ebml2.element.element_position(doc, clusters[found]), total_size, quiet)?
+            refs.push(CueRef { point: point, cluster_index: found })
+            start = found
+            have_start = true
+        } else {
+            let msg = "Could not find the matching block for timestamp ".clone()
+            msg.push(format_cue_seconds(stamp))
+            msg.push(" s\r\n")
+            write_err(msg)?
+            delete_node(mut doc, point)
+        }
+    }
+    end_progress(phase, phases, quiet)?
+    matroska2.cues.cues_sort(mut doc, cues, scale)
+    refs
+}
+
+/// Cite: LinkClusters live offset 12345 added to the cluster timestamp integer.
+fn shift_live_timestamps(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>) {
+    let i = 0
+    while i < clusters.len() {
+        let cluster = clusters[i]
+        if find_id(doc, cluster, matroska2.schema.TIMESTAMP_ID) is .Some(ts) {
+            let raw = read_uint(doc, ts)
+            set_existing_uint(mut doc, ts, raw + LIVE_TIMESTAMP_OFFSET.to_u64())
+        } else {
+            let _id = make_uint(mut doc, cluster, matroska2.schema.TIMESTAMP_ID, LIVE_TIMESTAMP_OFFSET.to_u64())
+        }
+        i = i + 1
+    }
+}
+
+/// Cite: SetClusterPrevSize. PrevSize follows Timestamp. Infinite size is applied
+/// only when live output still records PrevSize; unsafe live leaves clusters finite.
+fn settle_live_clusters(mut doc: ebml2.element.Document, clusters: Vec<corec.node.NodeId>, unsafe: bool) fails { ebml2.master.MasterError } {
+    if unsafe {
+        return
+    }
+    let prev = -1i64
+    let i = 0
+    while i < clusters.len() {
+        if prev >= 0 {
+            set_prev_size(mut doc, clusters[i], prev.to_u64())
+        } else {
+            delete_children_id(mut doc, clusters[i], matroska2.schema.PREV_SIZE_ID)
+        }
+        ebml2.element.set_infinite(mut doc, clusters[i])
+        ebml2.element.set_size_length(mut doc, clusters[i], 0)
+        prev = element_full(mut doc, clusters[i])?
+        i = i + 1
+    }
+}
+
+fn write_live_junk(mut stream: corec.stream.MemStream) {
+    let junk: Vec<u8> = []
+    let n = 0
+    while n < LIVE_JUNK_BYTES {
+        junk.push(LIVE_JUNK_BYTE)
+        n = n + 1
+    }
+    let _err = corec.stream.MemStream.write(mut stream, junk)
+}
+
 fn set_cue_cluster_pos(mut doc: ebml2.element.Document, point: corec.node.NodeId, relative: u64) {
     if find_id(doc, point, matroska2.schema.CUE_TRACK_POSITIONS_ID) is .Some(pos) {
         if find_id(doc, pos, matroska2.schema.CUE_CLUSTER_POSITION_ID) is .Some(cluster_pos) {
@@ -1528,13 +1688,21 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
     let seg_body = ebml2.element.Document.body(doc, segment)
     let total_size = if seg_body.is_finite { seg_body.end_position } else { data.len().to_i64() }
     let original_segment_data = if seg_body.is_finite && seg_body.data_size >= 0 { seg_body.data_size } else { -1 }
-    let phases = 3
+    // Cite mkclean.c:1909. The base count is 2. Unsafe and a non-live pass each add one.
+    let phases: i32 = 2
+    if flags.unsafe {
+        phases = phases + 1
+    }
+    if !flags.live {
+        phases = phases + 1
+    }
     let info: Option<corec.node.NodeId> = .None
     let tracks: Option<corec.node.NodeId> = .None
     let chapters: Option<corec.node.NodeId> = .None
     let tags: Option<corec.node.NodeId> = .None
     let attachments: Option<corec.node.NodeId> = .None
     let clusters: Vec<corec.node.NodeId> = []
+    let source_cues: Option<corec.node.NodeId> = .None
     let seg_limit = if seg_body.is_finite { seg_body.end_position } else { data.len().to_i64() }
     let cursor = ebml2.element.data_position(doc, segment).to_u64()
     while cursor < seg_limit.to_u64() && cursor < data.len() {
@@ -1560,7 +1728,7 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         }
         show_progress(1, phases, ebml2.element.element_position(doc, elt), total_size, flags.quiet)?
         let eid = ebml2.element.Document.body(doc, elt).ebml_id
-        if eid == matroska2.schema.INFO_ID || eid == matroska2.schema.TRACKS_ID || eid == matroska2.schema.CHAPTERS_ID || eid == matroska2.schema.TAGS_ID || eid == matroska2.schema.ATTACHMENTS_ID || eid == matroska2.schema.CLUSTER_ID || (eid == matroska2.schema.CUES_ID && flags.keep_cues) {
+        if eid == matroska2.schema.INFO_ID || eid == matroska2.schema.TRACKS_ID || eid == matroska2.schema.CHAPTERS_ID || eid == matroska2.schema.TAGS_ID || eid == matroska2.schema.ATTACHMENTS_ID || eid == matroska2.schema.CLUSTER_ID || (eid == matroska2.schema.CUES_ID && flags.keep_cues && !flags.live) {
             let loaded = try {
                 load_value(mut doc, elt, data, reg)?
                 true
@@ -1588,7 +1756,13 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
             delete_children_id(mut doc, elt, matroska2.schema.POSITION_ID)
             delete_children_id(mut doc, elt, matroska2.schema.PREV_SIZE_ID)
             clusters.push(elt)
-        } else if !(eid == matroska2.schema.CUES_ID && flags.keep_cues) {
+        } else if eid == matroska2.schema.CUES_ID && flags.keep_cues && !flags.live {
+            // Profile skips (CueRelativePosition on v2) happen while the cues are read.
+            let kept = reduce_size(mut doc, elt, reg, profile, flags.quiet, flags.unsafe)?
+            if kept {
+                source_cues = .Some(elt)
+            }
+        } else {
             delete_node(mut doc, elt)
         }
         let end = ebml2.element.end_position(doc, elt)
@@ -1669,9 +1843,24 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
             i = i + 1
         }
     }
+    if flags.live {
+        delete_children_id(mut doc, info_id, matroska2.schema.DURATION_ID)
+        shift_live_timestamps(mut doc, clusters.clone())
+    }
     let cue_refs: Vec<CueRef> = []
-    if clusters.len() > 1 && tracks is .Some(track_id) {
-        cue_refs = generate_cues(mut doc, clusters.clone(), track_id, scale.to_i64(), total_size, 2, phases, flags.quiet)?
+    let kept_cues = source_cues
+    if flags.live || clusters.len() < 2 {
+        if kept_cues is .Some(id) {
+            delete_node(mut doc, id)
+        }
+        kept_cues = .None
+    }
+    if !flags.live && clusters.len() > 1 {
+        if kept_cues is .Some(id) {
+            cue_refs = link_kept_cues(mut doc, id, clusters.clone(), scale, total_size, phases, flags.quiet)?
+        } else if tracks is .Some(track_id) {
+            cue_refs = generate_cues(mut doc, clusters.clone(), track_id, scale.to_i64(), total_size, 2, phases, flags.quiet)?
+        }
     }
     let cues_id = cues_master(doc, cue_refs.clone())
     if tracks is .Some(track_id) {
@@ -1695,85 +1884,99 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
             let _ = ebml2.master.use_checksum(mut doc, id, true)
         }
     }
-    let seek_head = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_HEAD_ID, ebml2.context.KIND_MASTER)
-    if !flags.unsafe {
-        let _ = ebml2.master.use_checksum(mut doc, seek_head, true)
-    }
-    let void_elt = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VOID_ID, ebml2.context.KIND_VOID)
-    let extra = EXTRA_SEEK_SPACE * 2
-    if tags is .None {
-        extra = extra + EXTRA_SEEK_SPACE
-    }
-    if attachments is .None {
-        extra = extra + EXTRA_SEEK_SPACE
-    }
-    if chapters is .None {
-        extra = extra + EXTRA_SEEK_SPACE
-    }
-    let _ok = ebml2.void.void_set_full_size(mut doc, void_elt, extra)
     let out_head = build_head(mut doc, profile, flags.unsafe)
     let head_full = element_full(mut doc, out_head)?
-    let size_len = if original_segment_data >= 0 {
-        ebml2.vint.coded_size_length(original_segment_data, 0, true)
-    } else {
-        8u8
-    }
-    let seg_id_len = ebml2.vint.id_length(matroska2.schema.SEGMENT_ID).to_i64()
-    let seg_data = head_full + seg_id_len + size_len.to_i64()
-    layout(mut doc, seek_head, void_elt, info_id, tracks, chapters, attachments, tags, cues_id, cue_refs.clone(), clusters.clone(), seg_data, flags.unsafe)?
     let stream = corec.stream.MemStream.new()
     render_to(mut doc, out_head, mut stream, true)?
-    let body_end = seg_data
-    body_end = body_end + element_full(mut doc, seek_head)?
-    body_end = body_end + element_full(mut doc, void_elt)?
-    body_end = body_end + element_full(mut doc, info_id)?
-    if tracks is .Some(id) {
-        body_end = body_end + element_full(mut doc, id)?
+    let segment_data_size = 0i64
+    let extra = 0i64
+    if flags.live {
+        // Cite: WriteJunk(Output, 134) in place of the SeekHead, and an infinite segment.
+        settle_live_clusters(mut doc, clusters.clone(), flags.unsafe)?
+        let segment = ebml2.element.Document.create(mut doc, matroska2.schema.SEGMENT_ID, ebml2.context.KIND_MASTER)
+        ebml2.element.set_infinite(mut doc, segment)
+        ebml2.element.set_size_length(mut doc, segment, 0)
+        let _ = ebml2.render.render_head(mut doc, segment, mut stream, false)?
+        write_live_junk(mut stream)
+    } else {
+        let seek_head = ebml2.element.Document.create(mut doc, matroska2.schema.SEEK_HEAD_ID, ebml2.context.KIND_MASTER)
+        if !flags.unsafe {
+            let _ = ebml2.master.use_checksum(mut doc, seek_head, true)
+        }
+        let void_elt = ebml2.element.Document.create(mut doc, ebml2.context.EBML_VOID_ID, ebml2.context.KIND_VOID)
+        extra = EXTRA_SEEK_SPACE * 2
+        if tags is .None {
+            extra = extra + EXTRA_SEEK_SPACE
+        }
+        if attachments is .None {
+            extra = extra + EXTRA_SEEK_SPACE
+        }
+        if chapters is .None {
+            extra = extra + EXTRA_SEEK_SPACE
+        }
+        let _ok = ebml2.void.void_set_full_size(mut doc, void_elt, extra)
+        let size_len = if original_segment_data >= 0 {
+            ebml2.vint.coded_size_length(original_segment_data, 0, true)
+        } else {
+            8u8
+        }
+        let seg_id_len = ebml2.vint.id_length(matroska2.schema.SEGMENT_ID).to_i64()
+        let seg_data = head_full + seg_id_len + size_len.to_i64()
+        layout(mut doc, seek_head, void_elt, info_id, tracks, chapters, attachments, tags, cues_id, cue_refs.clone(), clusters.clone(), seg_data, flags.unsafe)?
+        let body_end = seg_data
+        body_end = body_end + element_full(mut doc, seek_head)?
+        body_end = body_end + element_full(mut doc, void_elt)?
+        body_end = body_end + element_full(mut doc, info_id)?
+        if tracks is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if chapters is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if attachments is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if tags is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        if cues_id is .Some(id) {
+            body_end = body_end + element_full(mut doc, id)?
+        }
+        let i = 0
+        while i < clusters.len() {
+            body_end = body_end + element_full(mut doc, clusters[i])?
+            i = i + 1
+        }
+        segment_data_size = body_end - seg_data
+        let segment = ebml2.element.Document.create(mut doc, matroska2.schema.SEGMENT_ID, ebml2.context.KIND_MASTER)
+        ebml2.element.force_size(mut doc, segment, segment_data_size)
+        let use_len = size_len
+        let minimal = ebml2.vint.coded_size_length(segment_data_size, 0, true)
+        if minimal > use_len {
+            use_len = minimal
+        }
+        ebml2.element.set_size_length(mut doc, segment, use_len)
+        let _ = ebml2.render.render_head(mut doc, segment, mut stream, false)?
+        render_to(mut doc, seek_head, mut stream, false)?
+        render_to(mut doc, void_elt, mut stream, false)?
     }
-    if chapters is .Some(id) {
-        body_end = body_end + element_full(mut doc, id)?
-    }
-    if attachments is .Some(id) {
-        body_end = body_end + element_full(mut doc, id)?
-    }
-    if tags is .Some(id) {
-        body_end = body_end + element_full(mut doc, id)?
-    }
-    if cues_id is .Some(id) {
-        body_end = body_end + element_full(mut doc, id)?
-    }
-    let i = 0
-    while i < clusters.len() {
-        body_end = body_end + element_full(mut doc, clusters[i])?
-        i = i + 1
-    }
-    let segment_data_size = body_end - seg_data
-    let segment = ebml2.element.Document.create(mut doc, matroska2.schema.SEGMENT_ID, ebml2.context.KIND_MASTER)
-    ebml2.element.force_size(mut doc, segment, segment_data_size)
-    let use_len = size_len
-    let minimal = ebml2.vint.coded_size_length(segment_data_size, 0, true)
-    if minimal > use_len {
-        use_len = minimal
-    }
-    ebml2.element.set_size_length(mut doc, segment, use_len)
-    let _ = ebml2.render.render_head(mut doc, segment, mut stream, false)?
-    render_to(mut doc, seek_head, mut stream, false)?
-    render_to(mut doc, void_elt, mut stream, false)?
     render_to(mut doc, info_id, mut stream, false)?
     if tracks is .Some(id) {
         render_to(mut doc, id, mut stream, false)?
     }
-    if chapters is .Some(id) {
-        render_to(mut doc, id, mut stream, false)?
-    }
-    if attachments is .Some(id) {
-        render_to(mut doc, id, mut stream, false)?
-    }
-    if tags is .Some(id) {
-        render_to(mut doc, id, mut stream, false)?
-    }
-    if cues_id is .Some(id) {
-        render_to(mut doc, id, mut stream, false)?
+    if !flags.live {
+        if chapters is .Some(id) {
+            render_to(mut doc, id, mut stream, false)?
+        }
+        if attachments is .Some(id) {
+            render_to(mut doc, id, mut stream, false)?
+        }
+        if tags is .Some(id) {
+            render_to(mut doc, id, mut stream, false)?
+        }
+        if cues_id is .Some(id) {
+            render_to(mut doc, id, mut stream, false)?
+        }
     }
     let prev_ts = INVALID_TS
     let i = 0
@@ -1788,27 +1991,29 @@ fn transform(data: [u8], dst_name: str, flags: Phase1Flags) -> RemuxOutput needs
         i = i + 1
     }
     end_progress(phases, phases, flags.quiet)?
-    let prev_extra = 0i64
-    let ci = 0
-    while ci < clusters.len() {
-        if find_id(doc, clusters[ci], matroska2.schema.PREV_SIZE_ID) is .Some(prev) {
-            let full = ebml2.element.full_size(doc, prev, false)
-            if full > 0 {
-                prev_extra = prev_extra + full
+    if !flags.live {
+        let prev_extra = 0i64
+        let ci = 0
+        while ci < clusters.len() {
+            if find_id(doc, clusters[ci], matroska2.schema.PREV_SIZE_ID) is .Some(prev) {
+                let full = ebml2.element.full_size(doc, prev, false)
+                if full > 0 {
+                    prev_extra = prev_extra + full
+                }
             }
+            ci = ci + 1
         }
-        ci = ci + 1
-    }
-    // Cite mkclean.c:3307. Warn only when SegmentSize - ExtraSizeDiff - ExtraVoidSize
-    // exceeds the original segment. Print SegmentSize vs the original size.
-    let adjusted = segment_data_size - app_extra - prev_extra - extra
-    if !flags.quiet && original_segment_data >= 0 && adjusted > original_segment_data {
-        let bigger = "The segment written is bigger than the original ".clone()
-        bigger.push(i64_dec(segment_data_size))
-        bigger.push(" vs ")
-        bigger.push(i64_dec(original_segment_data))
-        bigger.push(" !\r\n")
-        write_err(bigger)?
+        // Cite mkclean.c:3307. Warn only when SegmentSize - ExtraSizeDiff - ExtraVoidSize
+        // exceeds the original segment. Print SegmentSize vs the original size.
+        let adjusted = segment_data_size - app_extra - prev_extra - extra
+        if !flags.quiet && original_segment_data >= 0 && adjusted > original_segment_data {
+            let bigger = "The segment written is bigger than the original ".clone()
+            bigger.push(i64_dec(segment_data_size))
+            bigger.push(" vs ")
+            bigger.push(i64_dec(original_segment_data))
+            bigger.push(" !\r\n")
+            write_err(bigger)?
+        }
     }
     if !flags.quiet {
         let done = "Finished cleaning & optimizing \"".clone()
