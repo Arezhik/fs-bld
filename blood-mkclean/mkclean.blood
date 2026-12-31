@@ -77,7 +77,11 @@ fn blank_cmd() -> Mkclean {
 }
 
 fn flags_of(cmd: Mkclean) -> app.pipeline.Phase1Flags {
+    // Cite: mkclean.c --optimize / --optimize_nv / --no-optimize. The later of
+    // --optimize and --optimize_nv sets OptimizeVideo. --no-optimize wins.
     let opt = cmd.optimize || cmd.optimize_nv
+    // --optimize sets OptimizeVideo. --optimize_nv clears it. Both: --optimize wins.
+    let optimize_video = cmd.optimize || !cmd.optimize_nv
     let alt = false
     if cmd.alt_3d is .Some(_) {
         alt = true
@@ -90,8 +94,20 @@ fn flags_of(cmd: Mkclean) -> app.pipeline.Phase1Flags {
         keep_cues: cmd.keep_cues,
         remux_flag: cmd.remux || alt,
         optimize: opt && !cmd.no_optimize,
+        optimize_video: optimize_video,
         unoptimize: cmd.no_optimize,
+        comp_algo: comp_algo_of(cmd),
     }
+}
+
+/// Cite: mkclean.c CompressionAlgo. -1 is none, 0 is zlib. Only "0" is accepted.
+fn comp_algo_of(cmd: Mkclean) -> i64 {
+    if cmd.compalgo is .Some(v) {
+        if v == "0" {
+            return 0
+        }
+    }
+    0 - 1
 }
 
 fn is_dash_opt(a: str) -> bool {
@@ -231,6 +247,15 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { st
         return 255
     }
     let parsed = parse_cli(args)
+    if parsed.cmd.compalgo is .Some(v) {
+        if v != "0" {
+            let msg = "Unsupported compression algorithm ".clone()
+            msg.push(v)
+            msg.push(" (0: zlib)\r\n")
+            std.sys.Stdio.write_err_bytes(msg)?
+            return 248
+        }
+    }
     if parsed.show_version {
         print_version()?
         return 255
@@ -264,6 +289,49 @@ fn with_program_name(args: Vec<str>) -> Vec<str> {
         i = i + 1
     }
     out
+}
+
+test "invalid compalgo exits -8 with the C message" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw: Vec<u8> = []
+        raw.push(0x1Au8)
+        std.sys.Fs.write("in.mkv", raw)?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--compalgo")
+        args.push("1")
+        args.push("in.mkv")
+        args.push("out.mkv")
+        let code = dispatch(args)?
+        assert code == 248
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "Unsupported compression algorithm 1 (0: zlib)\r\n"
+        let left = std.sys.Fs.exists("out.mkv")?
+        assert !left
+    }
+}
+
+test "compalgo 0 is accepted and optimize_nv does not optimize video" {
+    let args: Vec<str> = []
+    args.push("mkclean")
+    args.push("--optimize_nv")
+    args.push("--compalgo")
+    args.push("0")
+    args.push("in.mkv")
+    let parsed = parse_cli(args)
+    assert parsed.cmd.optimize_nv
+    assert !parsed.cmd.optimize
+    assert !parsed.cmd.no_optimize
+    let flags = flags_of(parsed.cmd)
+    assert flags.optimize
+    assert !flags.optimize_video
+    assert flags.comp_algo == 0
+    let both = blank_cmd()
+    both.optimize = true
+    both.no_optimize = true
+    let won = flags_of(both)
+    assert !won.optimize
+    assert won.unoptimize
 }
 
 test "runtime args keep --regression in front of the paths" {
