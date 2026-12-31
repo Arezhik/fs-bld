@@ -27,6 +27,7 @@ You are performing a post-session TDD retrospective.
      ```
      YYYY-MM-DD: <one-sentence lesson learned from this session>
      ```
+   - Blood-port retrospectives: see the dated subsections in `docs/tdd-lessons.md`.
 
 5. **Verify**
    - Run a targeted test (with `--filter`, `-R`, or equivalent) that covers the change or the previously failing case.

@@ -546,7 +546,7 @@ def tdd_guard_watches_blood_matroska2(guard_path: Path | None = None) -> bool:
         capture_output=True,
         check=False,
     )
-    return proc.returncode == 1
+    return proc.returncode == 2
 
 
 def cmd_self_test() -> int:
