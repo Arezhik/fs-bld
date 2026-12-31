@@ -1,12 +1,35 @@
 /// Matroska subset used by mkclean. Schema and the level-1 reader live in
 /// `schema.blood` and `segment.blood`. Block lacing and clusters live in
-/// `block.blood` and `cluster.blood`. Refs #46.
+/// `block.blood` and `cluster.blood`. Track ContentEncoding and zlib or
+/// header-strip compression live in `track.blood` and `compress.blood`.
+/// zlib uses deflate level 9. bzip2 and LZO1X stay Unsupported (Refs #47).
+/// Refs #46.
 namespace matroska2
 
 pub fn package_name() -> str {
     "matroska2"
 }
 
+/// Corpus paths are written relative to `blood-matroska2/`. From the repo
+/// root, drop the leading `../` so the same literal still opens the file.
+pub fn repo_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return path.clone()
+    }
+    if path.starts_with("../") {
+        let alt = path[3..path.len()].clone()
+        if std.sys.Fs.exists(alt)? {
+            return alt
+        }
+    }
+    path.clone()
+}
+
 test "package root is matroska2" {
     assert package_name() == "matroska2"
+}
+
+test "repo_path opens the ffmpeg corpus from this working directory" provide { std.sys.Host } {
+    let path = repo_path("../blood-mkclean/test-corpus/test-ffmpeg-default.mkv")?
+    assert std.sys.Fs.exists(path)?
 }

@@ -1,0 +1,444 @@
+/// zlib (algo 0) and header stripping (algo 3) for Matroska ContentEncoding.
+/// Cite: UnCompressFrameZLib / CompressFrameZLib (matroskamain.c, zlib level 9).
+/// bzip2 (algo 1) and LZO1X (algo 2) stay deferred under #47.
+/// `compress_frame_zlib` returns the full RFC 1950 stream. Whether a compressed
+/// CodecPrivate fits the original buffer is decided by the track helper.
+pub enum CompressError {
+    InvalidData,
+    Unsupported,
+    HeaderMismatch,
+}
+
+pub fn comp_zlib() -> i64 { 0 }
+
+pub fn comp_bzlib() -> i64 { 1 }
+
+pub fn comp_lzo1x() -> i64 { 2 }
+
+pub fn comp_headerstrip() -> i64 { 3 }
+
+pub fn comp_none() -> i64 { -1 }
+
+pub fn scope_block() -> u64 { 1 }
+
+pub fn scope_private() -> u64 { 2 }
+
+pub fn scope_next() -> u64 { 4 }
+
+fn zlib_options() -> std.compress.deflate.Options {
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = 67108864
+    opts.max_blocks = 1000000
+    opts.size_hint = 4096
+    opts
+}
+
+pub fn compress_frame_zlib(data: Vec<u8>) -> Vec<u8> fails { CompressError } {
+    std.compress.deflate.deflate_zlib_level(data, 9)
+}
+
+pub fn uncompress_frame_zlib(data: Vec<u8>) -> Vec<u8> fails { CompressError } {
+    let decoded = try std.compress.deflate.inflate_zlib(data, zlib_options())
+    if decoded is .Ok(bytes) {
+        return bytes
+    }
+    fail CompressError.InvalidData
+}
+
+pub fn compress_frame_headerstrip(frame: Vec<u8>, header: Vec<u8>) -> Vec<u8> fails { CompressError } {
+    if frame.len() < header.len() {
+        fail CompressError.HeaderMismatch
+    }
+    let i = 0
+    while i < header.len() {
+        if frame[i] != header[i] {
+            fail CompressError.HeaderMismatch
+        }
+        i = i + 1
+    }
+    let out: Vec<u8> = []
+    let j = header.len()
+    while j < frame.len() {
+        out.push(frame[j])
+        j = j + 1
+    }
+    out
+}
+
+pub fn uncompress_frame_headerstrip(frame: Vec<u8>, header: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0
+    while i < header.len() {
+        out.push(header[i])
+        i = i + 1
+    }
+    let j = 0
+    while j < frame.len() {
+        out.push(frame[j])
+        j = j + 1
+    }
+    out
+}
+
+pub fn longest_common_header(frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let .Some(base) = frames.get_cloned(0) else {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    let limit = base.len()
+    let n = 1
+    while n < frames.len() {
+        let .Some(cur) = frames.get_cloned(n) else {
+            limit = 0
+            break
+        }
+        if cur.len() < limit {
+            limit = cur.len()
+        }
+        let i = 0
+        while i < limit {
+            if base[i] != cur[i] {
+                limit = i
+                break
+            }
+            i = i + 1
+        }
+        n = n + 1
+    }
+    let out: Vec<u8> = []
+    let k = 0
+    while k < limit {
+        out.push(base[k])
+        k = k + 1
+    }
+    out
+}
+
+pub fn compress_frame(algo: i64, frame: Vec<u8>, header: Vec<u8>) -> Vec<u8> fails { CompressError } {
+    if algo == comp_bzlib() || algo == comp_lzo1x() {
+        fail CompressError.Unsupported
+    }
+    if algo == comp_headerstrip() {
+        return compress_frame_headerstrip(frame, header)?
+    }
+    if algo == comp_zlib() {
+        return compress_frame_zlib(frame)?
+    }
+    if algo == comp_none() {
+        return frame.clone()
+    }
+    fail CompressError.InvalidData
+}
+
+pub fn uncompress_frame(algo: i64, frame: Vec<u8>, header: Vec<u8>) -> Vec<u8> fails { CompressError } {
+    if algo == comp_bzlib() || algo == comp_lzo1x() {
+        fail CompressError.Unsupported
+    }
+    if algo == comp_headerstrip() {
+        return uncompress_frame_headerstrip(frame, header)
+    }
+    if algo == comp_zlib() {
+        return uncompress_frame_zlib(frame)?
+    }
+    if algo == comp_none() {
+        return frame.clone()
+    }
+    fail CompressError.InvalidData
+}
+
+fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    let v = b.to_u64()
+    if v >= 48 && v <= 57 {
+        return (v - 48).to_u8()
+    }
+    if v >= 97 && v <= 102 {
+        return (v - 87).to_u8()
+    }
+    (v - 55).to_u8()
+}
+
+fn hex_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let hi = hex_nibble(s.byte(i))
+        let lo = hex_nibble(s.byte(i + 1))
+        out.push(hi * 16 + lo)
+        i = i + 2
+    }
+    out
+}
+
+fn sample_hi() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x68)
+    out.push(0x69)
+    out
+}
+
+fn sample_hello() -> Vec<u8> {
+    hex_bytes("68656c6c6f")
+}
+
+fn sample_repeat_a() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 40 {
+        out.push(0x61)
+        i = i + 1
+    }
+    out
+}
+
+fn sample_nal() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x01)
+    out.push(0x65)
+    out
+}
+
+fn header_start_code() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x01)
+    out
+}
+
+test "compression algo and scope constants match libmatroska2" {
+    assert comp_zlib() == 0
+    assert comp_bzlib() == 1
+    assert comp_lzo1x() == 2
+    assert comp_headerstrip() == 3
+    assert comp_none() == -1
+    assert scope_block() == 1
+    assert scope_private() == 2
+    assert scope_next() == 4
+}
+
+test "header strip uncompress prepends ContentCompSettings" {
+    let frame = sample_nal()
+    let header = header_start_code()
+    let stored: Vec<u8> = []
+    stored.push(0x65)
+    let got = uncompress_frame_headerstrip(stored, header.clone())
+    assert bytes_eq(got, frame)
+}
+
+test "header strip compress removes a matching prefix" {
+    let frame = sample_nal()
+    let header = header_start_code()
+    let got = try compress_frame_headerstrip(frame, header)
+    assert got is .Ok
+    if got is .Ok(bytes) {
+        assert bytes.len() == 1
+        assert bytes[0] == 0x65
+    }
+}
+
+test "header strip compress errors when the frame is shorter than the header" {
+    let frame: Vec<u8> = []
+    frame.push(0x00)
+    let header = header_start_code()
+    let got = try compress_frame_headerstrip(frame, header)
+    assert got is .Err(CompressError.HeaderMismatch)
+}
+
+test "header strip compress errors when the prefix differs" {
+    let frame: Vec<u8> = []
+    frame.push(0x00)
+    frame.push(0x00)
+    frame.push(0x02)
+    frame.push(0x65)
+    let header = header_start_code()
+    let got = try compress_frame_headerstrip(frame, header)
+    assert got is .Err(CompressError.HeaderMismatch)
+}
+
+test "empty header strip compress keeps the frame" {
+    let frame = sample_hi()
+    let header: Vec<u8> = []
+    let got = try compress_frame_headerstrip(frame.clone(), header)
+    assert got is .Ok
+    if got is .Ok(bytes) {
+        assert bytes_eq(bytes, frame)
+    }
+}
+
+test "longest common header is the shared frame prefix" {
+    let a: Vec<u8> = []
+    a.push(0x00)
+    a.push(0x00)
+    a.push(0x01)
+    a.push(0x65)
+    let b: Vec<u8> = []
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x01)
+    b.push(0x41)
+    let c: Vec<u8> = []
+    c.push(0x00)
+    c.push(0x00)
+    c.push(0x02)
+    let frames: Vec<Vec<u8>> = []
+    frames.push(a)
+    frames.push(b)
+    frames.push(c)
+    let got = longest_common_header(frames)
+    assert got.len() == 2
+    assert got[0] == 0x00
+    assert got[1] == 0x00
+}
+
+test "longest common header is empty when the first byte differs" {
+    let a: Vec<u8> = []
+    a.push(0x01)
+    a.push(0x02)
+    let b: Vec<u8> = []
+    b.push(0x09)
+    let frames: Vec<Vec<u8>> = []
+    frames.push(a)
+    frames.push(b)
+    let got = longest_common_header(frames)
+    assert got.len() == 0
+}
+
+test "longest common header of one frame is that frame" {
+    let frame = sample_hi()
+    let frames: Vec<Vec<u8>> = []
+    frames.push(frame.clone())
+    assert bytes_eq(longest_common_header(frames), frame)
+}
+
+test "longest common header of no frames is empty" {
+    let frames: Vec<Vec<u8>> = []
+    assert longest_common_header(frames).len() == 0
+}
+
+test "bzip2 and lzo1x frame compression are unsupported #47" {
+    let frame = sample_hi()
+    let header: Vec<u8> = []
+    let bz = try compress_frame(comp_bzlib(), frame.clone(), header.clone())
+    assert bz is .Err(CompressError.Unsupported)
+    let lzo = try compress_frame(comp_lzo1x(), frame.clone(), header.clone())
+    assert lzo is .Err(CompressError.Unsupported)
+    let ubz = try uncompress_frame(comp_bzlib(), frame.clone(), header.clone())
+    assert ubz is .Err(CompressError.Unsupported)
+    let ulzo = try uncompress_frame(comp_lzo1x(), frame, header)
+    assert ulzo is .Err(CompressError.Unsupported)
+}
+
+test "zlib compress level 9 round-trips through uncompress" {
+    let raw = sample_hi()
+    let compressed = try compress_frame_zlib(raw.clone())
+    assert compressed is .Ok
+    if compressed is .Ok(bytes) {
+        assert bytes.len() >= 2
+        assert bytes[0] == 0x78
+        assert bytes[1] == 0xDA
+        let back = try uncompress_frame_zlib(bytes)
+        assert back is .Ok
+        if back is .Ok(plain) {
+            assert bytes_eq(plain, raw)
+        }
+    }
+}
+
+test "uncompress_frame_zlib decodes a C level-9 empty stream" {
+    // python3 zlib.compress(b"", 9), same bytes as C CompressFrameZLib.
+    let encoded = hex_bytes("78da030000000001")
+    let got = try uncompress_frame_zlib(encoded)
+    assert got is .Ok
+    if got is .Ok(plain) {
+        assert plain.len() == 0
+    }
+}
+
+test "compress_frame_zlib matches C level-9 on empty and short literals" {
+    let empty: Vec<u8> = []
+    let empty_c = try compress_frame_zlib(empty)
+    assert empty_c is .Ok
+    if empty_c is .Ok(bytes) {
+        assert bytes_eq(bytes, hex_bytes("78da030000000001"))
+    }
+    let hi_c = try compress_frame_zlib(sample_hi())
+    assert hi_c is .Ok
+    if hi_c is .Ok(bytes) {
+        assert bytes_eq(bytes, hex_bytes("78dacbc80400013b00d2"))
+    }
+    let hello_c = try compress_frame_zlib(sample_hello())
+    assert hello_c is .Ok
+    if hello_c is .Ok(bytes) {
+        assert bytes_eq(bytes, hex_bytes("78dacb48cdc9c90700062c0215"))
+    }
+}
+
+test "uncompress_frame_zlib decodes C level-9 hello and repeated-a streams" {
+    let hello = try uncompress_frame_zlib(hex_bytes("78dacb48cdc9c90700062c0215"))
+    assert hello is .Ok
+    if hello is .Ok(plain) {
+        assert bytes_eq(plain, sample_hello())
+    }
+    let repeated = try uncompress_frame_zlib(hex_bytes("78da4b4c240e000036eb0f29"))
+    assert repeated is .Ok
+    if repeated is .Ok(plain) {
+        assert bytes_eq(plain, sample_repeat_a())
+    }
+}
+
+test "zlib round-trip of a compressible buffer restores the bytes" {
+    let raw = sample_repeat_a()
+    let compressed = try compress_frame_zlib(raw.clone())
+    assert compressed is .Ok
+    if compressed is .Ok(bytes) {
+        let back = try uncompress_frame_zlib(bytes)
+        assert back is .Ok
+        if back is .Ok(plain) {
+            assert bytes_eq(plain, raw)
+        }
+    }
+}
+
+test "uncompress_frame_zlib rejects a truncated zlib header" {
+    let got = try uncompress_frame_zlib(hex_bytes("78da"))
+    assert got is .Err(CompressError.InvalidData)
+}
+
+test "compress_frame dispatches zlib, header strip, and none" {
+    let raw = sample_nal()
+    let header = header_start_code()
+    let stripped = try compress_frame(comp_headerstrip(), raw.clone(), header.clone())
+    assert stripped is .Ok
+    if stripped is .Ok(bytes) {
+        assert bytes.len() == 1
+        assert bytes[0] == 0x65
+        let restored = uncompress_frame_headerstrip(bytes, header)
+        assert bytes_eq(restored, raw)
+    }
+    let zipped = try compress_frame(comp_zlib(), sample_hi(), hex_bytes(""))
+    assert zipped is .Ok
+    if zipped is .Ok(bytes) {
+        assert bytes_eq(bytes, hex_bytes("78dacbc80400013b00d2"))
+    }
+    let same = try compress_frame(comp_none(), sample_hi(), hex_bytes(""))
+    assert same is .Ok
+    if same is .Ok(bytes) {
+        assert bytes_eq(bytes, sample_hi())
+    }
+}

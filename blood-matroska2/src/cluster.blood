@@ -1018,10 +1018,10 @@ test "header strip on link grows frame size and an unknown-size range stops at e
 }
 
 test "corpus files expose ten clusters" provide { std.sys.Host } {
-    let ffmpeg = "../blood-mkclean/test-corpus/test-ffmpeg-default.mkv"
-    let cues = "../blood-mkclean/test-corpus/test-ffmpeg-cues-front.mkv"
-    let cleaned = "../blood-mkclean/test-corpus/test-mkclean-0.9-optimize.mkv"
-    let merged = "../blood-mkclean/test-corpus/test-mkvmerge-default.mkv"
+    let ffmpeg = matroska2.repo_path("../blood-mkclean/test-corpus/test-ffmpeg-default.mkv")?
+    let cues = matroska2.repo_path("../blood-mkclean/test-corpus/test-ffmpeg-cues-front.mkv")?
+    let cleaned = matroska2.repo_path("../blood-mkclean/test-corpus/test-mkclean-0.9-optimize.mkv")?
+    let merged = matroska2.repo_path("../blood-mkclean/test-corpus/test-mkvmerge-default.mkv")?
     let same = "STRUCT clusters=10 blocks=710 sum_raw=44328 sum_rel=362160 sum_track=1180 sum_sz=131858 sum_lace=0 sum_kf=480 sum_key=480 sum_disc=0 sum_inv=0 sum_refs=0"
     let times = "ABS clusters=10 gsum=44328000000 nabs=710 asum=3546097000000"
     assert file_struct_line(ffmpeg)? == same
