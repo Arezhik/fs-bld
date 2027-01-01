@@ -109,8 +109,7 @@ jobs:
         working-directory: blood-matroska2
         run: blood test
 
-  # Python-only. Remux byte parity is still a stub (Phase 1 remux lands in a later PR),
-  # so this job does not run the side-by-side corpus comparison.
+  # Runs all Python unit tests in tests/unit.
   test-harness:
     runs-on: ubuntu-latest
     steps:

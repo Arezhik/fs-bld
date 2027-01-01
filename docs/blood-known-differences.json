@@ -12,6 +12,23 @@
       "c": {"exit_code": -6},
       "blood": {"exit_code": 0},
       "note": "C writes Cluster and Segment sizes past EOF and aborts in EBML_ElementRender. Blood keeps only children that end at or before EOF, omits the CueTime 5000 CuePoint, and exits 0."
+    },
+    {
+      "id": "windows-exit-code-fold",
+      "issue": 67,
+      "scope": "windows",
+      "platform": "windows",
+      "fixture": "mkclean CLI exit status on Windows",
+      "fixture_note": "PowerShell $LASTEXITCODE for the mkclean process. Not a corpus file, and not a Linux side-by-side case.",
+      "mode": "windows",
+      "examples": [
+        {"case": "--version, -h, or no arguments", "c": -1, "blood": 255},
+        {"case": "missing source file", "c": -2, "blood": 254},
+        {"case": "--doctype 99", "c": -8, "blood": 248}
+      ],
+      "c": {"platform": "windows"},
+      "blood": {"platform": "windows"},
+      "note": "Accepted difference under pinned Blood 0.0.27. On Windows, C mkclean returns signed 32-bit exit codes. Blood pub fn main() -> u8 in blood-mkclean/mkclean.blood returns fold_exit from blood-mkclean/pipeline.blood, which maps a negative code with code + 256. On Linux both appear as 8-bit values. This entry is Windows-scoped: its mode is not a Linux parity mode, it has no fixture_sha256, and its c/blood objects require platform windows, so scripts/verify.py does not treat it as a Linux known difference."
     }
   ]
 }
