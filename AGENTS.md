@@ -128,6 +128,7 @@ The hidden `base` preset sets `CMAKE_EXPORT_COMPILE_COMMANDS` to `ON`, and every
 
 ## Blood ports (blood-corec, blood-ebml2, blood-matroska2, blood-mkclean)
 
+- Blood work follows `.grok/skills/blood/SKILL.md`.
 - TDD: add or change the `test` first, run `blood test`, see it fail (red), then implement until green.
 - A Blood `test` takes no `needs` clause; supply layers with `provide { ... }`.
 - Build corpus and fixture paths with `matroska2.repo_path(...)` (or an equivalent that works from both directories). `blood test` must pass from the repo root and from the package directory.
