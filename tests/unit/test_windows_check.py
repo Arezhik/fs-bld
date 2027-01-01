@@ -428,6 +428,17 @@ class WindowsCheckTests(unittest.TestCase):
         self.assertIn('--pkg', text)
         self.assertIn("$Pkg", text)
 
+    def test_issue103_ps1_does_not_capture_invoke_output(self) -> None:
+        text = (REPO / "scripts" / "windows_check.ps1").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"=\s*Invoke-WindowsCheck\b")
+        self.assertRegex(text, r"(?m)^[ \t]*Invoke-WindowsCheck\b")
+        self.assertIn("$script:CheckCode", text)
+        self.assertRegex(text, r"\[string\[\]\]\$Pkg\s*=\s*@\(\)")
+        self.assertNotIn("&&", text)
+        self.assertIn("--pkg", text)
+        self.assertIn("finally", text)
+        self.assertIn("origin/main", text)
+
     def test_script_files(self) -> None:
         script = REPO / "scripts" / "windows_check.py"
         wrapper = REPO / "scripts" / "windows_check.ps1"

@@ -63,7 +63,8 @@ function Invoke-WindowsCheck {
         $resolved = Resolve-BloodBin -Explicit $Bin
         if ([string]::IsNullOrWhiteSpace($resolved)) {
             Write-Error "python and blood were not found"
-            return 2
+            $script:CheckCode = 2
+            return
         }
         $pkg = Join-Path $Root "blood-mkclean"
         Push-Location $pkg
@@ -75,10 +76,12 @@ function Invoke-WindowsCheck {
         }
         if ($code -eq 0) {
             Write-Output "WINDOWS_CHECK: PASS"
-            return 0
+            $script:CheckCode = 0
+            return
         }
         Write-Output "WINDOWS_CHECK: FAIL"
-        return 1
+        $script:CheckCode = 1
+        return
     }
     $argList = New-Object System.Collections.Generic.List[string]
     foreach ($prefix in $launcher.Prefix) {
@@ -110,9 +113,10 @@ function Invoke-WindowsCheck {
     }
     & $launcher.Exe @($argList.ToArray())
     if ($null -eq $LASTEXITCODE) {
-        return 1
+        $script:CheckCode = 1
+        return
     }
-    return $LASTEXITCODE
+    $script:CheckCode = $LASTEXITCODE
 }
 
 $script:CheckCode = 0
@@ -126,7 +130,7 @@ if (-not [string]::IsNullOrWhiteSpace($Ref)) {
             if ($LASTEXITCODE -ne 0) {
                 $script:CheckCode = $LASTEXITCODE
             } else {
-                $script:CheckCode = Invoke-WindowsCheck -Root $RepoRoot -Bin $BloodBin
+                Invoke-WindowsCheck -Root $RepoRoot -Bin $BloodBin
             }
         }
     } finally {
@@ -138,5 +142,5 @@ if (-not [string]::IsNullOrWhiteSpace($Ref)) {
     exit $script:CheckCode
 }
 
-$script:CheckCode = Invoke-WindowsCheck -Root $RepoRoot -Bin $BloodBin
+Invoke-WindowsCheck -Root $RepoRoot -Bin $BloodBin
 exit $script:CheckCode
