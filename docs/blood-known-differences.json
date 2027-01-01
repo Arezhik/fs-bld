@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "source": "docs/blood-known-differences.md",
+  "differences": [
+    {
+      "id": "truncated-cluster-regression",
+      "issue": 86,
+      "fixture": "test-ffmpeg-default.mkv prefix",
+      "fixture_note": "First 68884 bytes of blood-mkclean/test-corpus/test-ffmpeg-default.mkv. The cut falls inside the 6th Cluster.",
+      "fixture_sha256": "a444e8468f61f8d1da071b1435113eedd87c585ffda6fe048380b7547b713a94",
+      "mode": "--regression",
+      "c": {"exit_code": -6},
+      "blood": {"exit_code": 0},
+      "note": "C writes Cluster and Segment sizes past EOF and aborts in EBML_ElementRender. Blood keeps only children that end at or before EOF, omits the CueTime 5000 CuePoint, and exits 0."
+    }
+  ]
+}
