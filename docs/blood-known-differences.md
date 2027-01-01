@@ -13,3 +13,15 @@ Blood exits 0. The Segment size equals the output length. The last Cluster keeps
 This is intentional. Blood writes a valid file where C writes sizes past EOF and then aborts.
 
 Machine-readable manifest: [blood-known-differences.json](blood-known-differences.json). The truncated prefix is sha256 `a444e8468f61f8d1da071b1435113eedd87c585ffda6fe048380b7547b713a94` (68884 bytes). `--regression` expects C exit -6 and Blood exit 0.
+
+## Windows exit codes (issue #67)
+
+On Windows, C mkclean returns negative exit codes as signed 32-bit values. Blood mkclean folds those negative codes to 8-bit unsigned values (`code + 256`). PowerShell `$LASTEXITCODE` shows the difference:
+
+| Case | C mkclean | Blood mkclean |
+| --- | --- | --- |
+| `--version`, `-h`, or no arguments | -1 | 255 |
+| missing source file | -2 | 254 |
+| `--doctype 99` | -8 | 248 |
+
+The cause is `fold_exit` in `blood-mkclean/pipeline.blood` and `pub fn main() -> u8` in `blood-mkclean/mkclean.blood`. `main` returns the `u8` from `fold_exit`, which adds 256 to a negative code. This is an accepted difference under the pinned Blood 0.0.27 toolchain. On Linux both appear as 8-bit values, so this section does not describe a Linux parity failure.
