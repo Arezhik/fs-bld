@@ -116,6 +116,7 @@ Future step: `blood lint` exists on 0.0.27 but currently exits 1 on the workspac
 - Match the C reference at `f56a687` (mkclean v0.10.0). Cite the C file and line, for example `mkclean/mkclean.c:123`.
 - Do not copy bugs from the original C. Leave original C bugs for later work.
 - Record intentional differences in `docs/blood-known-differences.md` and `docs/blood-known-differences.json`. Pin each intentional difference with a test. The JSON is keyed by fixture sha256, mode, and the expected C and Blood results.
+- Compare one input with `scripts/parity_probe.py` (`--file`, `--hex`, or `--stdin`; `--all-modes` for the six regression modes). Build deterministic EBML fixtures with `scripts/ebml_fixture.py` (`build`, `preset`, `walk`). Shared VINT and element parsing lives in `scripts/ebml_util.py`.
 
 Remaining rules are in [AGENTS.md](../../../AGENTS.md) and [docs/tdd-lessons.md](../../../docs/tdd-lessons.md).
 
