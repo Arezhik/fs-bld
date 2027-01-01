@@ -18,11 +18,11 @@ Read `CMakeLists.txt`, `CMakePresets.json`, `docs/fork-conventions.md`, and the 
 ## Work as a feature engineer
 
 1. Restate the exact behavior or bug, including the expected exit code, output, and file behavior.
-2. Map, then slice. Before reading a large C or H file, run `python3 scripts/outline.py <file>` and read only the needed slice, at most 400 lines at a time. Read each named slice once, then edit.
+2. Map, then slice. Before reading a large C, H, or Blood file, run `python3 scripts/sym.py list <file>` and `python3 scripts/sym.py slice <file> START END`. Read only the needed slice, at most 400 lines at a time. Read each named slice once, then edit.
 3. Write a short plan for a concrete change and test. For ambiguous or high-risk work, wait for approval before editing.
 4. Use existing patterns and make a small, focused change. Do not add dependencies or refactor unrelated code.
 5. Add or update the smallest test that proves the changed behavior.
-6. Build and test with `./scripts/verify-tdd.sh`. Use a focused CTest name during a red-green loop, then the dev and sanitizer commands below before a pull request.
+6. Build and test with the CTest commands below, or `blood test` for Blood. Use a focused CTest name during a red-green loop, then the dev and sanitizer commands below before a pull request.
 7. Summarize the changed files, commands run, and pass/fail results.
 
 Do not change CI or release configuration unless the task explicitly asks for it. Do not add debug prints as a test-discovery technique.
@@ -64,32 +64,38 @@ ctest --test-dir build/dev -R '^test_mk(clean|validator|parts)_unit$' --output-o
 
 ## Local TDD verification
 
-`scripts/verify-tdd.sh` configures a CMake preset when its cache is missing, builds, runs CTest, and checks formatting without modifying files. On Windows, run it under Git Bash so the Bash script and the multi-config `--config Release` / `-C Release` flags work.
+Locate a symbol with `scripts/sym.py` before opening a large file. Focused C tests use CTest. Blood tests use `blood test` from the package directory, or `scripts/blood-test-all.sh` from the repo root.
 
-During a red-green loop, pass the focused test name or regex:
-
-```sh
-./scripts/verify-tdd.sh test_mkclean_unit
-```
-
-Before opening a pull request:
+During a red-green loop, build the dev preset and run one CTest name or regex:
 
 ```sh
-./scripts/verify-tdd.sh
-./scripts/verify-tdd.sh --sanitizers
-./scripts/quality-check.sh --require-tools
+cmake --preset dev
+cmake --build --preset dev --parallel
+ctest --test-dir build/dev -R '^test_mkclean_unit$' --output-on-failure
 ```
 
-The default preset is `dev`. `--sanitizers` selects `asan-ubsan`. A test filter that matches nothing is a failure. If `clang-format` is not installed, the script prints a notice and continues; `--require-format` or `CI=true` fails instead.
+Before opening a pull request, run the dev suite, the AddressSanitizer and UndefinedBehaviorSanitizer suite, and the Blood and Python tests:
 
-`scripts/quality-check.sh` is the formatting and static-analysis gate. It reuses the `verify-tdd.sh` format rules and runs `clang-tidy` and `cppcheck` on changed `tests/unit/*.c` and `mf_*.c` files. Findings in included upstream code fail only on lines the diff changes. `mf_apply_strict_warnings` and `mf_add_sidecar_library` attach the `mf_strict_warnings` interface to those fork targets only.
+```sh
+cmake --preset dev
+cmake --build --preset dev --parallel
+ctest --test-dir build/dev --output-on-failure
+cmake --preset asan-ubsan
+cmake --build --preset asan-ubsan --parallel
+ctest --test-dir build/asan-ubsan --output-on-failure
+scripts/blood-test-all.sh
+python3 -m unittest discover -s tests/unit
+```
+
+The default preset is `dev`. The sanitizer preset is `asan-ubsan`. A test filter that matches nothing is a failure. On Windows, pass `--config Release` to `cmake --build` and `-C Release` to `ctest` for a multi-config generator. Format and static analysis for changed C and H files follow `docs/fork-conventions.md`. `mf_apply_strict_warnings` and `mf_add_sidecar_library` attach the `mf_strict_warnings` interface to those fork targets only.
 
 ## Build and test
 
 Map a file before editing it:
 
 ```sh
-python3 scripts/outline.py path/to/file.c
+python3 scripts/sym.py list path/to/file.c
+python3 scripts/sym.py slice path/to/file.c START END
 ```
 
 Configure, build, and run one test:
@@ -129,6 +135,7 @@ The hidden `base` preset sets `CMAKE_EXPORT_COMPILE_COMMANDS` to `ON`, and every
 ## Blood ports (blood-corec, blood-ebml2, blood-matroska2, blood-mkclean)
 
 - Blood work follows `.grok/skills/blood/SKILL.md`.
+- Navigate large `.blood` and `.c` files with `scripts/sym.py` (`list`, `show`, `at`, `callers`, `slice`, `api`). See `.grok/skills/blood-locate/SKILL.md`.
 - TDD: add or change the `test` first, run `blood test`, see it fail (red), then implement until green.
 - A Blood `test` takes no `needs` clause; supply layers with `provide { ... }`.
 - Build corpus and fixture paths with `matroska2.repo_path(...)` (or an equivalent that works from both directories). `blood test` must pass from the repo root and from the package directory.

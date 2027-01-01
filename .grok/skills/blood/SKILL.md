@@ -9,7 +9,7 @@ fs-bld is pinned to Blood 0.0.27. Check with `blood --version` (local path `~/.b
 
 `namespace` is dotted; there are no imports. Use qualified names for public definitions. Prelude items include `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`.
 
-Before writing a reusable helper, look at the existing packages (`blood-corec`, `blood-ebml2`, `blood-matroska2`) and run `blood map --sig 'std.*<kw>*'` (offline). `blood show --docs <sym>` shows one definition.
+Before writing a reusable helper, look at the existing packages (`blood-corec`, `blood-ebml2`, `blood-matroska2`) and run `blood map --sig 'std.*<kw>*'` (offline). `blood show --docs <sym>` shows one definition. `scripts/sym.py api <keyword>` prints the same stdlib and workspace signatures through `blood map` and `blood show`. Navigate a large `.blood` or `.c` file with `scripts/sym.py` (`list`, `show`, `at`, `callers`, `slice`) instead of reading it whole. See `.grok/skills/blood-locate/SKILL.md`.
 
 ## Write this
 
@@ -55,7 +55,7 @@ Verified on 0.0.27:
 - Zero-arg closure: `retry() { ... }`. Parenthesize closures in `if` / `while` / `match` / `for` headers. `match` works on `str` with `|`.
 - Comments are `//` and `///` only; `/* */` is rejected. Prefer no trailing semicolons (0.0.27 still accepts them). One statement per line.
 - `defer` runs on structured exits, not traps.
-- Bytes: `std.bytes.Bytes.new()`, `.push_byte(u8)`, `.push_bytes([u8])`, `.push_u16_be` and the same for `u24` / `u32` / `u64`, little-endian and big-endian, `.clear()`, `.to_str()?`. `std.bytes.of_str(str) -> Vec<u8>`. `std.bytes.validate_utf8(bytes)?` raises `Malformed`. Look up exact signatures with `blood show --sig`.
+- Bytes: `std.bytes.Bytes.new()`, `.push_byte(u8)`, `.push_bytes([u8])`, `.push_u16_be` and the same for `u24` / `u32` / `u64`, little-endian and big-endian, `.clear()`, `.to_str()?`. `std.bytes.of_str(str) -> Vec<u8>`. `std.bytes.validate_utf8(bytes)?` raises `Malformed`. Look up exact signatures with `scripts/sym.py api <keyword>` or `blood show --sig`.
 - `@overflow(wrap)` is verified for wrapping arithmetic. Integer conversions with `to_*()` are unchecked; check ranges when a format requires it.
 - Views do not keep buffers alive. Bare borrows; `mut` exclusive; `move` takes ownership.
 - `std.mem.replace(mut place, value)` and `std.mem.take` exist.
