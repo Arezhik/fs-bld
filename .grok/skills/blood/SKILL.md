@@ -79,6 +79,7 @@ Verified on 0.0.27:
 - Add or change the test first, run `blood test`, see it fail for the expected reason, then implement until green.
 - The hook `.grok/hooks/tdd-guard` (configured in `.grok/hooks/tdd.json`) runs `scripts/tdd_guard.py`. Keep the hook executable; never disable or bypass it.
 - A Blood test takes no `needs` clause; supply layers with `provide { ... }`.
+- Typecheck a snippet with `scripts/blood_snippet.py`. Scaffold C-oracle tests with `scripts/blood_tdd.py` and `.grok/skills/blood-tdd/SKILL.md`.
 
 ### Windows-portable tests
 
