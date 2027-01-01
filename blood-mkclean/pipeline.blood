@@ -22,6 +22,8 @@ pub struct Phase1Flags {
     /// Cite: mkclean.c --alt-3d. The track number is `alt_track`.
     alt_3d: bool,
     alt_track: i64,
+    /// Cite: mkclean.c:1704 Alternate3DTracks. Empty falls back to `alt_track`.
+    alt_tracks: Vec<i64> = [],
     /// Cite: mkclean.c GetTimeDate. Corec seconds since 2001-01-01. Regression
     /// ignores this and stores 1. `main` fills the live clock; tests leave 1.
     date_seconds: i64 = 1,
@@ -1329,10 +1331,8 @@ fn clean_one_track(mut doc: ebml2.element.Document, track: corec.node.NodeId, at
         return dropped
     }
     let track_type = child_uint(doc, track, matroska2.schema.TRACK_TYPE_ID)?? 0
+    // Cite: mkclean.c:1015 clears one Alternate3DTracks slot, not later tracks.
     let alt_here = alt_on
-    if alt_here && number_i == alt_track && track_type != 1 {
-        alt_here = false
-    }
     if find_id(doc, track, matroska2.schema.VIDEO_ID) is .Some(video) {
         let width = child_uint(doc, video, matroska2.schema.PIXEL_WIDTH_ID)?? 0
         let height = child_uint(doc, video, matroska2.schema.PIXEL_HEIGHT_ID)?? 0
@@ -1745,7 +1745,21 @@ fn combine_matching_eye(mut doc: ebml2.element.Document, tracks: corec.node.Node
     true
 }
 
-fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, attachments: Option<corec.node.NodeId>, quiet: bool, profile: u32, src_profile: u32, alt_on: bool, alt_track: i64, clusters: Vec<corec.node.NodeId>, depth: u64) -> CleanTracks needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn alt_track_marked(alt_track: i64, alt_tracks: Vec<i64>, number: i64) -> bool {
+    if alt_track >= 0 && number == alt_track {
+        return true
+    }
+    let i = 0u64
+    while i < alt_tracks.len() {
+        if alt_tracks[i] == number {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, attachments: Option<corec.node.NodeId>, quiet: bool, profile: u32, src_profile: u32, alt_on: bool, alt_track: i64, alt_tracks: Vec<i64>, clusters: Vec<corec.node.NodeId>, depth: u64) -> CleanTracks needs { std.sys.Stdio } fails { std.sys.IoError } {
     let list = kids(doc, tracks)
     let next_profile = profile
     let next_alt = alt_on
@@ -1754,7 +1768,10 @@ fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, atta
             continue
         }
         let number = child_uint(doc, track, matroska2.schema.TRACK_NUMBER_ID)?? 0
-        let cleaned = clean_one_track(mut doc, track, attachments, quiet, mut next_profile, src_profile, next_alt, alt_track)?
+        let number_i = number.to_i64()
+        let marked = alt_track_marked(alt_track, alt_tracks.clone(), number_i)
+        let one = if marked { number_i } else { 0 - 1 }
+        let cleaned = clean_one_track(mut doc, track, attachments, quiet, mut next_profile, src_profile, next_alt, one)?
         next_profile = cleaned.profile
         next_alt = cleaned.alt_on
         if !cleaned.kept && cleaned.drop_blocks {
@@ -1763,7 +1780,7 @@ fn clean_tracks(mut doc: ebml2.element.Document, tracks: corec.node.NodeId, atta
         if cleaned.kept && cleaned.match_eye != 0 && depth < 8 {
             let combined = combine_matching_eye(mut doc, tracks, track, number, cleaned.match_eye, quiet)?
             if combined {
-                return clean_tracks(mut doc, tracks, attachments, quiet, next_profile, src_profile, next_alt, alt_track, clusters.clone(), depth + 1)?
+                return clean_tracks(mut doc, tracks, attachments, quiet, next_profile, src_profile, next_alt, alt_track, alt_tracks.clone(), clusters.clone(), depth + 1)?
             }
         }
     }
@@ -5461,6 +5478,7 @@ fn copy_flags(flags: Phase1Flags) -> Phase1Flags {
         timestamp_scale: flags.timestamp_scale,
         alt_3d: flags.alt_3d,
         alt_track: flags.alt_track,
+        alt_tracks: flags.alt_tracks.clone(),
         date_seconds: flags.date_seconds,
     }
 }
@@ -5752,7 +5770,7 @@ fn prepare_doc(move state: ParseState) -> Prepared needs { std.sys.Stdio, std.sy
         write_err("Warning: the source Segment has no Track Info section (can be a chapter file)\r\n")?
     }
     if tracks is .Some(track_id) {
-        let cleaned = clean_tracks(mut doc, track_id, attachments, flags.quiet, profile, src_profile, flags.alt_3d, flags.alt_track, clusters.clone(), 0)?
+        let cleaned = clean_tracks(mut doc, track_id, attachments, flags.quiet, profile, src_profile, flags.alt_3d, flags.alt_track, flags.alt_tracks.clone(), clusters.clone(), 0)?
         if cleaned.code != 0 {
             write_err("No Tracks left to use!\r\n")?
             return stop_prepared(cleaned.code)

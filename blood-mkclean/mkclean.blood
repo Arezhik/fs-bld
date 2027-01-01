@@ -33,10 +33,14 @@ pub struct Mkclean {
     read_buffer: Option<str>,
     @cli.Command(long: "write-buffer", help: "write buffer KiB")
     write_buffer: Option<str>,
-    @cli.Command(short: "q", long: "quiet", help: "only output errors")
+    @cli.Command(long: "quiet", help: "only output errors")
     quiet: bool,
     @cli.Command(long: "version", help: "show the version")
     version: bool,
+    /// Cite: mkclean.c:1708-1709. The later of --optimize / --optimize_nv wins.
+    optimize_video: bool,
+    /// Cite: mkclean.c:1689-1705. Every --alt-3d track number.
+    alt_3d_tracks: Vec<i64>,
     @cli.Command(positional: true, help: "Matroska source file")
     src: Option<str>,
     @cli.Command(positional: true, help: "optional destination file")
@@ -72,6 +76,7 @@ fn blank_cmd() -> Mkclean {
         doctype: .None, timecodescale: .None, optimize: false, optimize_nv: false,
         no_optimize: false, compalgo: .None, unsafe: false, regression: false,
         read_buffer: .None, write_buffer: .None, quiet: false, version: false,
+        optimize_video: true, alt_3d_tracks: [],
         src: .None, dst: .None,
     }
 }
@@ -171,14 +176,16 @@ fn string_to_int64(text: str) -> i64 {
 }
 
 fn flags_of(cmd: Mkclean) -> app.pipeline.Phase1Flags {
-    // Cite: mkclean.c --optimize / --optimize_nv / --no-optimize. The later of
-    // --optimize and --optimize_nv sets OptimizeVideo. --no-optimize wins.
+    // Cite: mkclean.c:1708-1709. The later of --optimize and --optimize_nv sets
+    // OptimizeVideo. --no-optimize clears Optimize.
     let opt = cmd.optimize || cmd.optimize_nv
-    // --optimize sets OptimizeVideo. --optimize_nv clears it. Both: --optimize wins.
-    let optimize_video = cmd.optimize || !cmd.optimize_nv
+    let optimize_video = cmd.optimize_video
     let alt = false
     let alt_track = 0 - 1
-    if cmd.alt_3d is .Some(v) {
+    if cmd.alt_3d_tracks.len() > 0 {
+        alt = true
+        alt_track = cmd.alt_3d_tracks[cmd.alt_3d_tracks.len() - 1]
+    } else if cmd.alt_3d is .Some(v) {
         alt = true
         alt_track = parse_i64_text(v)
     }
@@ -207,6 +214,7 @@ fn flags_of(cmd: Mkclean) -> app.pipeline.Phase1Flags {
         timestamp_scale: timestamp_scale,
         alt_3d: alt,
         alt_track: alt_track,
+        alt_tracks: cmd.alt_3d_tracks.clone(),
     }
 }
 
@@ -220,26 +228,14 @@ fn comp_algo_of(cmd: Mkclean) -> i64 {
     0 - 1
 }
 
-fn is_dash_opt(a: str) -> bool {
-    a.len() > 0 && a.byte(0) == 45u8
+/// Cite: corec tcsisame_ascii. Option names are ASCII case-insensitive.
+fn same_opt(a: str, lit: str) -> bool {
+    corec.text.tcsisame_ascii(a, lit)
 }
 
-fn takes_value(a: str) -> bool {
-    a == "--doctype" || a == "--timecodescale" || a == "--compalgo" || a == "--alt-3d"
-}
-
-fn has_prefix(a: str, prefix: str) -> bool {
-    if a.len() < prefix.len() {
-        return false
-    }
-    let i = 0u64
-    while i < prefix.len() {
-        if a.byte(i) != prefix.byte(i) {
-            return false
-        }
-        i = i + 1
-    }
-    true
+/// Cite: corec tcsnicmp_ascii. Used for `--read-buffer=` and `--write-buffer=`.
+fn has_prefix_ci(a: str, prefix: str) -> bool {
+    corec.text.tcsnicmp_ascii(a, prefix, prefix.len()) == 0
 }
 
 fn suffix_at(a: str, at: u64) -> str {
@@ -313,56 +309,83 @@ struct CliParsed {
     rejected: Option<str>,
     /// Cite: ApplyBufferOption. Set before any file is opened. Exit -8.
     buffer_error: Option<str>,
+    /// Cite: mkclean.c:1757. Unknown tokens with at least two argv slots after them.
+    unknowns: Vec<str>,
     cmd: Mkclean,
 }
 
-/// Options precede paths. Cite mkclean.c wmain option loop.
+/// Cite: mkclean.c:1639-1758. Every argv entry is tested. A recognized option
+/// sets the input index to the following slot. Value flags need `i+2 < argc`.
 fn parse_cli(args: Vec<str>) -> CliParsed {
     let cmd = blank_cmd()
     let show_version = false
     let show_help = false
-    let unknown_open: Option<str> = .None
-    let rejected: Option<str> = .None
+    let unknowns: Vec<str> = []
     let buffer_error: Option<str> = .None
-    let positional: u64 = 0
+    let input_index = 1u64
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
-        if positional == 0 && is_dash_opt(a) {
-            if a == "--version" {
-                show_version = true
-                cmd.version = true
-            } else if a == "-h" || a == "--help" {
-                show_help = true
-            } else if a == "--quiet" || a == "-q" {
-                cmd.quiet = true
-            } else if a == "--regression" {
-                cmd.regression = true
-            } else if a == "--remux" {
-                cmd.remux = true
-            } else if a == "--keep-cues" {
-                cmd.keep_cues = true
-            } else if a == "--live" {
-                cmd.live = true
-            } else if a == "--optimize" {
-                cmd.optimize = true
-            } else if a == "--optimize_nv" {
-                cmd.optimize_nv = true
-            } else if a == "--no-optimize" {
-                cmd.no_optimize = true
-            } else if a == "--unsafe" {
-                cmd.unsafe = true
-            } else if a == "--read-buffer" || a == "--write-buffer" || has_prefix(a, "--read-buffer=") || has_prefix(a, "--write-buffer=") {
+        if same_opt(a, "--keep-cues") {
+            cmd.keep_cues = true
+            input_index = i + 1
+        } else if same_opt(a, "--remux") {
+            cmd.remux = true
+            input_index = i + 1
+        } else if same_opt(a, "--live") {
+            cmd.live = true
+            input_index = i + 1
+        } else if same_opt(a, "--doctype") && i + 2 < args.len() {
+            i = i + 1
+            let v = args[i].clone()
+            cmd.doctype = .Some(v.clone())
+            input_index = i + 1
+            if doctype_code(v) == 0 {
+                break
+            }
+        } else if same_opt(a, "--timecodescale") && i + 2 < args.len() {
+            i = i + 1
+            cmd.timecodescale = .Some(args[i].clone())
+            input_index = i + 1
+        } else if same_opt(a, "--alt-3d") && i + 2 < args.len() {
+            i = i + 1
+            let v = args[i].clone()
+            cmd.alt_3d = .Some(v.clone())
+            cmd.alt_3d_tracks.push(parse_i64_text(v))
+            input_index = i + 1
+        } else if same_opt(a, "--unsafe") {
+            cmd.unsafe = true
+            input_index = i + 1
+        } else if same_opt(a, "--optimize") {
+            cmd.optimize = true
+            cmd.optimize_video = true
+            input_index = i + 1
+        } else if same_opt(a, "--optimize_nv") {
+            cmd.optimize_nv = true
+            cmd.optimize_video = false
+            input_index = i + 1
+        } else if same_opt(a, "--compalgo") && i + 2 < args.len() {
+            i = i + 1
+            let v = args[i].clone()
+            cmd.compalgo = .Some(v.clone())
+            input_index = i + 1
+            if v != "0" {
+                break
+            }
+        } else if same_opt(a, "--regression") {
+            cmd.regression = true
+            input_index = i + 1
+        } else if has_prefix_ci(a, "--read-buffer=") || same_opt(a, "--read-buffer") || has_prefix_ci(a, "--write-buffer=") || same_opt(a, "--write-buffer") {
                 // Cite: mkclean.c ApplyBufferOption. Default 64 KiB when the
                 // next token is not a size. `=N` is part of this argv token.
                 let name = "--read-buffer".clone()
                 let equals: Option<str> = .None
-                if a == "--write-buffer" || has_prefix(a, "--write-buffer=") {
+                if same_opt(a, "--write-buffer") || has_prefix_ci(a, "--write-buffer=") {
                     name = "--write-buffer".clone()
                 }
-                if has_prefix(a, "--read-buffer=") {
+                if has_prefix_ci(a, "--read-buffer=") {
                     equals = .Some(suffix_at(a, 14))
-                } else if has_prefix(a, "--write-buffer=") {
+                } else if has_prefix_ci(a, "--write-buffer=") {
                     equals = .Some(suffix_at(a, 15))
                 }
                 let kib = 64i64
@@ -402,51 +425,40 @@ fn parse_cli(args: Vec<str>) -> CliParsed {
                 } else {
                     cmd.read_buffer = .Some(stored)
                 }
-            } else if takes_value(a) {
-                if i + 1 >= args.len() {
-                    rejected = .Some(a)
-                    break
-                }
-                i = i + 1
-                let v = args[i].clone()
-                if a == "--doctype" {
-                    cmd.doctype = .Some(v)
-                } else if a == "--timecodescale" {
-                    cmd.timecodescale = .Some(v)
-                } else if a == "--compalgo" {
-                    cmd.compalgo = .Some(v)
-                } else if a == "--alt-3d" {
-                    cmd.alt_3d = .Some(v)
-                }
-            } else if args.len() > 2 && i < args.len() - 2 {
-                unknown_open = .Some(a.clone())
-                cmd.src = .Some(a)
-                break
-            } else {
-                cmd.src = .Some(a)
-                positional = 1
+                input_index = i + 1
+            } else if same_opt(a, "--no-optimize") {
+                cmd.no_optimize = true
+                input_index = i + 1
+            } else if same_opt(a, "--quiet") {
+                cmd.quiet = true
+                input_index = i + 1
+            } else if same_opt(a, "--version") {
+                show_version = true
+                cmd.version = true
+                input_index = i + 1
+            } else if same_opt(a, "--help") || same_opt(a, "-h") {
+                show_version = true
+                show_help = true
+                cmd.version = true
+                input_index = i + 1
+            } else if i + 2 < args.len() {
+                unknowns.push(a.clone())
             }
-        } else if positional > 0 && is_dash_opt(a) {
-            rejected = .Some(a)
-            break
-        } else if positional == 0 {
-            cmd.src = .Some(a)
-            positional = 1
-        } else if positional == 1 {
-            cmd.dst = .Some(a)
-            positional = 2
-        } else {
-            rejected = .Some(a)
-            break
-        }
         i = i + 1
+    }
+    if input_index < args.len() {
+        cmd.src = .Some(args[input_index].clone())
+        if input_index + 1 < args.len() {
+            cmd.dst = .Some(args[args.len() - 1].clone())
+        }
     }
     CliParsed {
         show_version: show_version,
         show_help: show_help,
-        unknown_open: unknown_open,
-        rejected: rejected,
+        unknown_open: .None,
+        rejected: .None,
         buffer_error: buffer_error,
+        unknowns: unknowns,
         cmd: cmd,
     }
 }
@@ -505,6 +517,11 @@ fn dispatch_at(args: Vec<str>, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio
         return 255
     }
     let parsed = parse_cli(args)
+    let u = 0u64
+    while u < parsed.unknowns.len() {
+        unknown_parameter(parsed.unknowns[u].clone())?
+        u = u + 1
+    }
     if parsed.buffer_error is .Some(msg) {
         std.sys.Stdio.write_err_bytes(msg)?
         return 248
@@ -527,23 +544,12 @@ fn dispatch_at(args: Vec<str>, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio
             return 248
         }
     }
-    if parsed.show_version {
-        print_version()?
-        return 255
-    }
     if parsed.show_help {
         print_usage()?
         return 255
     }
-    if parsed.rejected is .Some(name) {
-        unknown_parameter(name)?
-        return 254
-    }
-    if parsed.unknown_open is .Some(name) {
-        unknown_parameter(name)?
-    }
-    if parsed.cmd.src is .None {
-        print_usage()?
+    if parsed.show_version || parsed.cmd.src is .None {
+        print_version()?
         return 255
     }
     let code = run_at(parsed.cmd, now)?
@@ -560,6 +566,27 @@ fn with_program_name(args: Vec<str>) -> Vec<str> {
         i = i + 1
     }
     out
+}
+
+/// Cite: mkclean.c:1741-1751. `--write-buffer=` uses the same ASCII case fold as `--read-buffer=`.
+test "--WRITE-BUFFER=64 stores the write buffer and keeps the paths" {
+    let args: Vec<str> = []
+    args.push("mkclean")
+    args.push("--WRITE-BUFFER=64")
+    args.push("in.mkv")
+    args.push("out.mkv")
+    let parsed = parse_cli(args)
+    let write_ok = if parsed.cmd.write_buffer is .Some(spec) { spec == "64" } else { false }
+    assert write_ok
+    let read_absent = parsed.cmd.read_buffer is .None
+    assert read_absent
+    let no_buffer_error = parsed.buffer_error is .None
+    assert no_buffer_error
+    assert parsed.unknowns.len() == 0
+    let src_ok = if parsed.cmd.src is .Some(path) { path == "in.mkv" } else { false }
+    assert src_ok
+    let dst_ok = if parsed.cmd.dst is .Some(path) { path == "out.mkv" } else { false }
+    assert dst_ok
 }
 
 test "unknown doctype exits -8 and does not write" {
@@ -848,6 +875,12 @@ test "help exits and prints version" {
     }
 }
 
+fn version_and_usage() -> str {
+    let text = VERSION_LINE.clone()
+    text.push(HELP_TEXT)
+    text
+}
+
 test "version flag prints only the version line" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let code = dispatch(argv("mkclean", "--version"))?
@@ -855,6 +888,181 @@ test "version flag prints only the version line" {
         let out = std.sys.Stdio.Capture.stderr_text()?
         assert out.contains("mkclean v0.10.0")
         assert !out.contains("Usage:")
+    }
+}
+
+/// Cite: mkclean.c:1646-1756 tcsisame_ascii. `--VERSION` is `--version`.
+test "--VERSION prints only the version line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv("mkclean", "--VERSION"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == VERSION_LINE
+    }
+}
+
+/// Cite: mkclean.c:1756. `-H` sets ShowVersion and ShowUsage.
+test "-H prints version and usage" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv("mkclean", "-H"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == version_and_usage()
+    }
+}
+
+/// Cite: mkclean.c:1760-1763. Options and no source print only the version line.
+test "--QUIET alone prints only the version line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv("mkclean", "--QUIET"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == VERSION_LINE
+    }
+}
+
+test "--quiet alone prints only the version line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv("mkclean", "--quiet"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == VERSION_LINE
+    }
+}
+
+/// Cite: mkclean.c:1755-1756. Both orders set ShowVersion and ShowUsage.
+test "--version -h prints version and usage" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv3("mkclean", "--version", "-h"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == version_and_usage()
+    }
+}
+
+test "-h --version prints version and usage" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv3("mkclean", "-h", "--version"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == version_and_usage()
+    }
+}
+
+/// Cite: mkclean.c:1754. `-q` is not `--quiet`. Alone, it is the input path.
+test "-q alone is not quiet and is opened as a path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv("mkclean", "-q"))?
+        assert code == 254
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "Could not open file \"-q\" for reading\r\n"
+    }
+}
+
+/// Cite: mkclean.c:1757. `-q` before two later args is an unknown parameter.
+/// Scanning continues, so `--regression` still applies and the paths stay paths.
+test "-q before paths is unknown and does not enable quiet" {
+    let args: Vec<str> = []
+    args.push("mkclean")
+    args.push("-q")
+    args.push("--REGRESSION")
+    args.push("in.mkv")
+    args.push("out.mkv")
+    let parsed = parse_cli(args)
+    assert !parsed.cmd.quiet
+    assert parsed.cmd.regression
+    assert parsed.unknowns.len() == 1
+    assert parsed.unknowns[0] == "-q"
+    if parsed.cmd.src is .Some(src) {
+        assert src == "in.mkv"
+    } else {
+        assert false
+    }
+    if parsed.cmd.dst is .Some(dst) {
+        assert dst == "out.mkv"
+    } else {
+        assert false
+    }
+}
+
+/// Cite: mkclean.c:1729 tcsnicmp_ascii("--read-buffer=").
+test "--READ-BUFFER=64 is a read buffer and keeps the paths" {
+    let args: Vec<str> = []
+    args.push("mkclean")
+    args.push("--READ-BUFFER=64")
+    args.push("in.mkv")
+    args.push("out.mkv")
+    let parsed = parse_cli(args)
+    if parsed.cmd.read_buffer is .Some(v) {
+        assert v == "64"
+    } else {
+        assert false
+    }
+    if parsed.cmd.src is .Some(src) {
+        assert src == "in.mkv"
+    } else {
+        assert false
+    }
+    if parsed.cmd.dst is .Some(dst) {
+        assert dst == "out.mkv"
+    } else {
+        assert false
+    }
+    assert parsed.unknowns.len() == 0
+}
+
+test "--READ-BUFFER=64 alone prints only the version line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv("mkclean", "--READ-BUFFER=64"))?
+        assert code == 255
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == VERSION_LINE
+    }
+}
+
+/// Cite: mkclean.c:1708-1709. The later flag writes OptimizeVideo.
+test "later optimize flag wins" {
+    let nv_last: Vec<str> = []
+    nv_last.push("mkclean")
+    nv_last.push("--optimize")
+    nv_last.push("--optimize_nv")
+    nv_last.push("in.mkv")
+    let nv_flags = flags_of(parse_cli(nv_last).cmd)
+    assert nv_flags.optimize
+    assert !nv_flags.optimize_video
+    let opt_last: Vec<str> = []
+    opt_last.push("mkclean")
+    opt_last.push("--OPTIMIZE_NV")
+    opt_last.push("--OPTIMIZE")
+    opt_last.push("in.mkv")
+    let opt_flags = flags_of(parse_cli(opt_last).cmd)
+    assert opt_flags.optimize
+    assert opt_flags.optimize_video
+}
+
+/// Cite: mkclean.c:1689-1705. Each --alt-3d marks another track number.
+test "repeated alt-3d keeps every track number" {
+    let args: Vec<str> = []
+    args.push("mkclean")
+    args.push("--ALT-3D")
+    args.push("1")
+    args.push("--alt-3d")
+    args.push("2")
+    args.push("in.mkv")
+    args.push("out.mkv")
+    let parsed = parse_cli(args)
+    assert parsed.cmd.alt_3d_tracks.len() == 2
+    assert parsed.cmd.alt_3d_tracks[0] == 1
+    assert parsed.cmd.alt_3d_tracks[1] == 2
+}
+
+/// Cite: mkclean.c:1649. A value flag needs a slot after the value (`i+1<argc-1`).
+test "--doctype at the end is the input path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = dispatch(argv3("mkclean", "--doctype", "4"))?
+        assert code == 254
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "Could not open file \"--doctype\" for reading\r\n"
     }
 }
 
@@ -881,15 +1089,17 @@ test "unknown option names the parameter and tries to open it" {
     }
 }
 
-test "option after a path is rejected" {
+/// Cite: mkclean.c:1646. `--regression` still updates InputPathIndex, so
+/// `mkclean in.mkv --regression` has no source left and prints the version line.
+test "option after a path prints only the version line" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let raw: Vec<u8> = []
         raw.push(0x1Au8)
         std.sys.Fs.write("in.mkv", raw)?
         let code = dispatch(argv3("mkclean", "in.mkv", "--regression"))?
-        assert code == 254
+        assert code == 255
         let out = std.sys.Stdio.Capture.stderr_text()?
-        assert out.contains("Unknown parameter '--regression'")
+        assert out == VERSION_LINE
         let left = std.sys.Fs.exists("in.mkv")?
         assert left
     }
@@ -1441,5 +1651,76 @@ test "remux splits laced aac and matches the mkvmerge bytes" {
         let out = std.sys.Fs.read(dst)?
         assert out.len() == 135998
         assert sha256_hex(out) == "47e87226c3def43ec817c2378b8d5d197cde65c3caa9989a092790295bd9a810"
+    }
+}
+
+/// Cite: mkclean.c:1708-1709. `--optimize --optimize_nv` leaves OptimizeVideo at 0.
+test "optimize then optimize_nv matches the C bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = std.test.TempDir.join(tmp, "nv-last.mkv")?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--regression")
+        args.push("--quiet")
+        args.push("--optimize")
+        args.push("--optimize_nv")
+        args.push(src)
+        args.push(dst.clone())
+        assert dispatch(args)? == 0
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137743
+        assert sha256_hex(out) == "f21830f146bc07fa01d1fc8dad5f1ba0961168e815a081d02681120849dfd1c3"
+    }
+}
+
+/// Cite: mkclean.c:1708. `--optimize_nv --optimize` leaves OptimizeVideo at 1.
+test "optimize_nv then optimize matches the C bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = std.test.TempDir.join(tmp, "opt-last.mkv")?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--regression")
+        args.push("--quiet")
+        args.push("--OPTIMIZE_NV")
+        args.push("--OPTIMIZE")
+        args.push(src)
+        args.push(dst.clone())
+        assert dispatch(args)? == 0
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137282
+        assert sha256_hex(out) == "9fb974cf01442ab287b1410987b2901611ee9da76d5fb882f6d2df3cae68d5d0"
+    }
+}
+
+/// Cite: mkclean.c:1689-1705. Both --alt-3d values are kept. On this fixture
+/// track 2 is not video, so the bytes match a single `--alt-3d 1`.
+test "two alt-3d flags match the C bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let src = corpus_src("test-ffmpeg-default.mkv")?
+        let dst = std.test.TempDir.join(tmp, "alt.mkv")?
+        let args: Vec<str> = []
+        args.push("mkclean")
+        args.push("--regression")
+        args.push("--quiet")
+        args.push("--doctype")
+        args.push("3")
+        args.push("--alt-3d")
+        args.push("1")
+        args.push("--alt-3d")
+        args.push("2")
+        args.push(src)
+        args.push(dst.clone())
+        assert dispatch(args)? == 0
+        let out = std.sys.Fs.read(dst)?
+        assert out.len() == 137747
+        assert sha256_hex(out) == "964764b7428ce4240dcc38dcb7b23e839b319e5ea094ed9de80373b2852f66fe"
     }
 }
