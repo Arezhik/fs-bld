@@ -9,9 +9,8 @@ on:
       - 'blood-corec/**'
       - 'blood-ebml2/**'
       - 'blood-matroska2/**'
-      - 'scripts/mkclean_side_by_side.py'
-      - 'scripts/tdd_guard.py'
-      - 'tests/unit/test_mkclean_harness.py'
+      - 'scripts/**'
+      - 'tests/unit/**'
       - '.github/workflows/blood-test.yml'
   pull_request:
     paths:
@@ -20,9 +19,8 @@ on:
       - 'blood-corec/**'
       - 'blood-ebml2/**'
       - 'blood-matroska2/**'
-      - 'scripts/mkclean_side_by_side.py'
-      - 'scripts/tdd_guard.py'
-      - 'tests/unit/test_mkclean_harness.py'
+      - 'scripts/**'
+      - 'tests/unit/**'
       - '.github/workflows/blood-test.yml'
 
 jobs:
@@ -118,5 +116,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unit test the mkclean harness and TDD guard
-        run: python3 -m unittest discover -s tests/unit -p 'test_mkclean_harness.py' -v
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.27
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests/unit -v

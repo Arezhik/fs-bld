@@ -100,14 +100,14 @@ provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
 
 ### Inner loop and finish
 
-Inner loop: from the package directory, `blood test -k '<text>'`, then `blood test`.
+Inner loop: from the repo root, `scripts/verify.sh --focus <pkg> -k <filter>`. That runs `blood test -k` in the package and does not write a full-gate receipt.
 
 Finish, from the repo root:
 
-1. `blood check` (in the repo root and in `blood/` if mkparts changed). Verified: `blood check` exists on 0.0.27 and passes on the root, all four workspace packages, and `blood/`.
-2. `scripts/blood-test-all.sh`
-3. `python3 -m unittest discover -s tests/unit`
-4. `python3 scripts/mkclean_side_by_side.py --c-bin <C mkclean v0.10.0> --blood-bin <Blood mkclean>`; repeat with `--flags '<flag set>'` for affected modes. Build Blood mkclean in `blood-mkclean/` with `blood build -o <path>`.
+1. `scripts/verify.sh` runs the full gate: Blood 0.0.27, `blood check`, `scripts/blood-test-all.sh`, the corec and ebml2 parity ctests, mkclean side-by-side for the six regression modes, and `scripts/portability_check.py`.
+2. `scripts/verify.sh --check-receipt` exits 0 only when that full gate passed for the current worktree fingerprint.
+
+`blood check` on 0.0.27 passes at the repo root, the four workspace packages, and `blood/`. The gate builds Blood mkclean under `build/blood-mkclean` unless `--blood-bin` is set.
 
 Future step: `blood lint` exists on 0.0.27 but currently exits 1 on the workspace because of existing lint findings. Make it a finish step only after the tree is clean. Do not run `blood lint --fix` across unrelated files.
 
@@ -115,7 +115,7 @@ Future step: `blood lint` exists on 0.0.27 but currently exits 1 on the workspac
 
 - Match the C reference at `f56a687` (mkclean v0.10.0). Cite the C file and line, for example `mkclean/mkclean.c:123`.
 - Do not copy bugs from the original C. Leave original C bugs for later work.
-- Record intentional differences in `docs/blood-known-differences.md` if that file exists; if it does not exist yet, create it. Pin each intentional difference with a test.
+- Record intentional differences in `docs/blood-known-differences.md` and `docs/blood-known-differences.json`. Pin each intentional difference with a test. The JSON is keyed by fixture sha256, mode, and the expected C and Blood results.
 
 Remaining rules are in [AGENTS.md](../../../AGENTS.md) and [docs/tdd-lessons.md](../../../docs/tdd-lessons.md).
 

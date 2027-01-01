@@ -11,3 +11,5 @@ Cues in that partial `--regression` file are 96 bytes. Five CuePoints (times 0, 
 Blood exits 0. The Segment size equals the output length. The last Cluster keeps only children that end at or before EOF, including that complete audio SimpleBlock, and its size stays inside the file. Blood does not write the CueTime 5000 CuePoint, so the Cues payload is 80 bytes. `--remux` uses the same clamp: complete blocks from the truncated Cluster are kept, and the past-EOF CuePoint is not written.
 
 This is intentional. Blood writes a valid file where C writes sizes past EOF and then aborts.
+
+Machine-readable manifest: [blood-known-differences.json](blood-known-differences.json). The truncated prefix is sha256 `a444e8468f61f8d1da071b1435113eedd87c585ffda6fe048380b7547b713a94` (68884 bytes). `--regression` expects C exit -6 and Blood exit 0.
